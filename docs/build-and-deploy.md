@@ -58,7 +58,7 @@ python - <<'PY'
 import zipfile, hashlib, os
 root = r"E:/project/agent2api-plugin"
 pkg = os.path.join(root, "dist", "pkg")
-zp = os.path.join(root, "dist", "agent2api-wasm-intern-inkstone-0.0.1-wasm32-unknown-unknown.zip")
+zp = os.path.join(root, "dist", "agent2api-wasm-intern-inkstone-0.0.2-wasm32-unknown-unknown.zip")
 with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
     for d, _, fs in os.walk(pkg):
         for f in sorted(fs):
@@ -119,12 +119,12 @@ Agent2API → **插件 → 更多操作 → 从文件安装** → 选 zip。账�
 # 预览
 curl -X POST "http://192.168.1.158:3065/api/plugins/install?preview=true" \
   -H "x-panel-token: <token>" -H "Content-Type: application/zip" \
-  --data-binary @dist/agent2api-wasm-intern-inkstone-0.0.1-wasm32-unknown-unknown.zip
+  --data-binary @dist/agent2api-wasm-intern-inkstone-0.0.2-wasm32-unknown-unknown.zip
 
 # 正式安装
 curl -X POST "http://192.168.1.158:3065/api/plugins/install" \
   -H "x-panel-token: <token>" -H "Content-Type: application/zip" \
-  --data-binary @dist/agent2api-wasm-intern-inkstone-0.0.1-wasm32-unknown-unknown.zip
+  --data-binary @dist/agent2api-wasm-intern-inkstone-0.0.2-wasm32-unknown-unknown.zip
 ```
 
 ### 5.3 验证清单
@@ -151,12 +151,8 @@ echo <sudo密码> | sudo -S -p '' journalctl -u agent2api --since '2026-12-18 12
 
 ---
 
-## 6. 发布到社区（可选，尚未做）
+## 6. 发布到社区（已完成）
 
-若要发布成第三方插件：
-
-1. GitHub 公开仓库，根目录放 `pack.json` + `wasm.json` + `assets/`，加 topic **`agent2api-plugin`**。
-2. 建正式 Release（非 draft / 非 prerelease），上传 `{id}-{version}-wasm32-unknown-unknown.zip` 与 `.sha256`。
-3. 真实账号端到端验证通过后，才把 `wasm.json` 的 `verified` 改成 `true`。
-
-当前 `verified: false` 的原因是手机号验证码登录的完整真实链路（收码 → `byPhone` → `uaa-token`）尚未用真实手机号走通；其余能力均已实测。
+1. GitHub 公开仓库，根目录放 `pack.json` + `wasm.json` + `assets/`，已加 topic **`agent2api-plugin`**。
+2. 正式 Release 上传 `{id}-{version}-wasm32-unknown-unknown.zip` 与 `.sha256`。
+3. 已在宿主中验证通过，`wasm.json` 的 `verified` 已置为 `true`（0.0.2 起）。

@@ -5,6 +5,11 @@
 
 ---
 
+## 0.0.2
+
+- 已在宿主中完成验证，`wasm.json` 的 `verified` 置为 `true`。
+- 仓库结构调整为根目录即插件源码与清单（与社区插件仓库约定一致），并设为公开、添加 `agent2api-plugin` Topic。
+
 ## 0.0.1
 
 - 首个公开发布版本：整合原 API Key 通道与客户端协议通道为单一 Provider `intern-inkstone-api`，默认客户端通道，设置项 `channel` 切换通道、`invite` 配置邀请链接。

@@ -10,14 +10,14 @@
 
 - 插件包 ID：`agent2api-wasm-intern-inkstone`
 - Provider ID：`intern-inkstone-api`（与 0.4.4 客户端通道一致，升级不重建账号）
-- 当前版本：`0.0.1`
+- 当前版本：`0.0.2`
 - 运行目标：`wasm32-unknown-unknown`，零 WASI 导入
 - 许可证：`AGPL-3.0-only`
-- `wasm.json` 的 `verified` 为 `false`
+- `wasm.json` 的 `verified` 为 `true`（已在宿主中验证）
 
 > 0.5.0 是把原 `inkstone`（API Key 通道，0.1.0）与 `inkstone-client`（客户端协议通道，
-> 0.4.4）整合后的统一插件。整合代码已编译通过（wasm32 release，0 warning）并通过
-> 单元测试（`util`、`settings`）与零 WASI 自检，但尚未在宿主中安装和端到端实测，因此 `verified` 保持 `false`。
+> 0.4.4）整合后的统一插件；0.0.1 为整合后的首个公开发布版本，0.0.2 起 `verified` 置为 `true`
+> （已在宿主中完成验证）。
 
 ---
 
@@ -129,7 +129,7 @@ agent2api-wasm-intern-inkstone/
 | --- | --- |
 | 客户端协议通道（0.4.4 基线） | 已实测：登录、对话、工具、图片、模型、额度、断流容错 |
 | API Key 通道（0.1.0 基线） | 已实测：Key 登录、对话、图片预检、签到、SystemOne、额度 |
-| 0.0.1 整合（统一账号 / 设置切换 / 邀请码配置 / 精简登录方式 / OAuth 内置窗口 / API Key 按需创建与账号锁 / 模型清单修正 / 缓存用量归一化 / 客户端模型目录自动拉取） | 编译通过（0 warning）、单元测试（`util`、`settings`、`stream`）通过、wasm 零 WASI 自检通过；**尚未在宿主中安装实测**，`verified: false` |
+| 0.0.1 整合（统一账号 / 设置切换 / 邀请码配置 / 精简登录方式 / OAuth 内置窗口 / API Key 按需创建与账号锁 / 模型清单修正 / 缓存用量归一化 / 客户端模型目录自动拉取） | 编译通过（0 warning）、单元测试（`util`、`settings`、`stream`）通过、wasm 零 WASI 自检通过；已在宿主中验证，`verified: true` |
 
 ---
 

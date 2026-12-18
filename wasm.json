@@ -1,6 +1,6 @@
 {
   "abi": 1,
-  "verified": false,
+  "verified": true,
   "requires": [
     "http.v1",
     "http.timeout.v1",

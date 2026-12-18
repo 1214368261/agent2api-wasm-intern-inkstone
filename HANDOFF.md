@@ -1,6 +1,6 @@
 # 接手须知（给改 bug 的人）
 
-这份是 Agent2API 提供商插件 `agent2api-wasm-intern-inkstone`（v0.0.2）的完整源码。
+这份是 Agent2API 提供商插件 `agent2api-wasm-intern-inkstone`（v0.0.3）的完整源码。
 **难点不在写代码，而在上游协议有很多隐式约束**——`docs/protocol.md` 把踩过的每条报错和原因
 都记下来了，动手前请先看它。
 
@@ -144,6 +144,7 @@ src/
 
 ## 5. 当前状态
 
+- 0.0.3 新增 `channel=auto` 自动降级、额度接口 Bearer→Cookie 回退、Key 上限安全提示与设置文案优化；`wasm32` release 编译、单元测试与打包记录见 `docs/changelog.md` 0.0.3。
 - 0.0.2 基于 0.0.1（整合代码在 0.5.0 基础上恢复官方 `logo.png` 图标、新增设置项 `invite` 邀请码/邀请链接，登录方式精简为 3 种，OAuth 支持内置窗口与系统浏览器，登录不再自动创建 API Key、改为缺 Key 时按需创建并加账号锁，模型兜底清单更新为 9 个、缓存用量字段归一化、客户端通道 models.list 缓存失效时自动拉取），**wasm32 release 编译通过（0 warning）、单元测试（`util`、`settings`、`stream`）通过、
   零 WASI 自检通过并已生成 `dist/` 安装包**；已在宿主中验证，`wasm.json` 的 `verified` 为 `true`。
 - 已知待验证项：设置切换后模型目录刷新、按需创建 API Key 的真实链路、OAuth 回调换 token、

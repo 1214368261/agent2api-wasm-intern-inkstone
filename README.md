@@ -7,10 +7,11 @@
 | --- | --- | --- | --- |
 | 客户端协议通道（默认） | `client` | `uaa-token` + `ssoUid` | 直连桌面客户端接口 `/api/orbit/v1/local-agent/*`，单价约为 API Key 通道的 1/25，支持深度思考、工具调用、图片输入、会话复用与断流容错 |
 | API Key 通道 | `api_key` | `sk-` API Key（可选 Cookie） | OpenAI 兼容 `/v1/chat/completions`，长期凭据，支持图片预检、每月免费墨点签到与 `intern-decision-4b`（SystemOne） |
+| 自动模式 | `auto` | 两者皆可 | 优先客户端协议通道；登录态缺失或过期时自动降级到 API Key 通道（按 API Key 单价计费），模型清单会显示当前实际通道 |
 
 - 插件包 ID：`agent2api-wasm-intern-inkstone`
 - Provider ID：`intern-inkstone-api`（与 0.4.4 客户端通道一致，升级不重建账号）
-- 当前版本：`0.0.2`
+- 当前版本：`0.0.3`
 - 运行目标：`wasm32-unknown-unknown`，零 WASI 导入
 - 许可证：`AGPL-3.0-only`
 - `wasm.json` 的 `verified` 为 `true`（已在宿主中验证）
@@ -56,7 +57,10 @@
 ## 3. 功能
 
 - **设置切换通道**：声明 `settings.schema.v1`，在 Agent2API 插件设置里选择
-  「客户端协议通道」或「API Key 通道」；模型缓存按通道隔离，切换后请刷新模型目录。
+  「客户端协议通道」「自动」或「API Key 通道」；模型缓存按实际生效通道隔离。宿主保存设置时不会回调插件，
+  但下次读取/刷新模型目录时插件会检测通道变化并自动拉取当前通道实时清单（`models.list` 缓存缺失、通道不匹配或超过 10 分钟时自动拉取）。
+- **自动模式**：`channel=auto` 时按账号登录态自动选择通道，客户端登录态不可用时在对话和模型目录中自动降级到 API Key 通道，并在模型清单 `message` 中给出降级提示。
+- **额度接口认证回退**：额度与账号校验接口先发 `Authorization: Bearer`，若返回未授权（401 / A0211 / -10002）再以 `Cookie: uaa-token=...` 重试一次。
 - **邀请码 / 邀请链接**：插件设置 `invite` 可填完整邀请链接，或只填邀请码 / 用户 ID；
   短信登录发现手机号未注册时，提示中的注册地址会使用该邀请链接。
 - **模型目录**：客户端通道 6 个内置模型 + `intern-decision-4b`；API Key 通道 9 个内置模型 +
@@ -69,7 +73,7 @@
 - **SystemOne 决策模型**：`intern-decision-4b` 映射到 `/v1/systemone`，支持 `choice` / `noul`。
 - **额度与签到**：墨点额度（5 小时 / 7 天窗口 + 月度免费包）；每月免费墨点幂等领取。
 - **错误处理**：API Key 通道 401/402/403 停止重试，429/5xx 交给宿主默认重试；错误文本中的
-  凭据会被脱敏。
+  凭据会被脱敏。API Key 创建达到每账号 10 把上限时返回 `inkstone_key_limit` 并提示到控制台清理，不会按名称前缀自动删除 Key。
 
 ---
 

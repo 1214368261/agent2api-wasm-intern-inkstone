@@ -58,7 +58,7 @@ python - <<'PY'
 import zipfile, hashlib, os
 root = r"E:/project/agent2api-plugin"
 pkg = os.path.join(root, "dist", "pkg")
-zp = os.path.join(root, "dist", "agent2api-wasm-intern-inkstone-0.0.2-wasm32-unknown-unknown.zip")
+zp = os.path.join(root, "dist", "agent2api-wasm-intern-inkstone-0.0.3-wasm32-unknown-unknown.zip")
 with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
     for d, _, fs in os.walk(pkg):
         for f in sorted(fs):
@@ -119,12 +119,12 @@ Agent2API → **插件 → 更多操作 → 从文件安装** → 选 zip。账�
 # 预览
 curl -X POST "http://192.168.1.158:3065/api/plugins/install?preview=true" \
   -H "x-panel-token: <token>" -H "Content-Type: application/zip" \
-  --data-binary @dist/agent2api-wasm-intern-inkstone-0.0.2-wasm32-unknown-unknown.zip
+  --data-binary @dist/agent2api-wasm-intern-inkstone-0.0.3-wasm32-unknown-unknown.zip
 
 # 正式安装
 curl -X POST "http://192.168.1.158:3065/api/plugins/install" \
   -H "x-panel-token: <token>" -H "Content-Type: application/zip" \
-  --data-binary @dist/agent2api-wasm-intern-inkstone-0.0.2-wasm32-unknown-unknown.zip
+  --data-binary @dist/agent2api-wasm-intern-inkstone-0.0.3-wasm32-unknown-unknown.zip
 ```
 
 ### 5.3 验证清单

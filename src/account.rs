@@ -13,7 +13,7 @@ use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 use base64::Engine;
 use sha2::{Digest, Sha256};
 
-use crate::{api, keys, PROVIDER_ID};
+use crate::{api, keys, settings, PROVIDER_ID};
 
 const SECRET_SCHEMA: u32 = 2;
 
@@ -355,6 +355,44 @@ pub fn token_expires_at(uaa: &str) -> Option<i64> {
     let value: Value = serde_json::from_slice(&decoded).ok()?;
     let exp = value.get("exp")?.as_i64()?;
     (exp > 0).then_some(exp.saturating_mul(1000))
+}
+
+/// 客户端登录态是否可用于客户端通道。
+///
+/// 要求存在 uaa-token，且 JWT 的 `exp` 尚未到期（留 60 秒余量）；
+/// 无法解析 `exp` 的不透明 token 视为可用，由上游返回 401 时再降级。
+pub fn client_ready(secret: &Value) -> bool {
+    let uaa = uaa_token(secret);
+    if uaa.is_empty() {
+        return false;
+    }
+    match token_expires_at(&uaa) {
+        Some(expires_at) => expires_at > sdk::now().saturating_add(60_000),
+        None => true,
+    }
+}
+
+/// 解析实际生效的通道（只返回 `client` 或 `api_key`）。
+///
+/// - `client`：始终客户端通道；
+/// - `api_key`：始终 API Key 通道；
+/// - `auto`：有可用客户端登录态时用客户端通道，否则降级到 API Key 通道。
+///   无账号上下文（如 `account` 为空）时按客户端通道处理，以保留缓存语义。
+pub fn resolve_channel_with(record: Option<&Value>) -> String {
+    match settings::channel().as_str() {
+        settings::CHANNEL_API_KEY => settings::CHANNEL_API_KEY.to_string(),
+        settings::CHANNEL_AUTO => match record {
+            Some(record) if client_ready(&record["secret"]) => settings::CHANNEL_CLIENT.to_string(),
+            Some(_) => settings::CHANNEL_API_KEY.to_string(),
+            None => settings::CHANNEL_CLIENT.to_string(),
+        },
+        _ => settings::CHANNEL_CLIENT.to_string(),
+    }
+}
+
+/// 结合当前账号上下文解析实际生效的通道（`client` / `api_key`）。
+pub fn resolved_channel() -> String {
+    resolve_channel_with(sdk::account().ok().as_ref())
 }
 
 /// 剩余天数（向上取整），无效 token 返回 None。

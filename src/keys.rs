@@ -29,7 +29,9 @@ pub fn create(cookie: &str, uaa: &str, uid: &str, requested: Option<&str>) -> Re
         };
         match create_once(cookie, uaa, &name, &protected) {
             Ok(created) => return Ok(created),
-            Err(error) if error.upstream_code == Some(-15109) => {
+            Err(error)
+                if matches!(error.upstream_code, Some(-15109 | -15108)) =>
+            {
                 last = Some(error);
                 continue;
             }
@@ -62,8 +64,16 @@ fn create_once(cookie: &str, uaa: &str, name: &str, protected: &[String]) -> Res
     let value = client::response_json(response);
     if !(200..300).contains(&status) || errors::failed(&value) {
         let mut error = errors::upstream(status, &value, protected);
-        if error.upstream_code == Some(-15100) || error.message.contains("上限") {
-            error.message = "端砚控制台 Key 数量已达上限或触发风控，请手动粘贴已有 API Key".to_string();
+        // 仅识别官方上限错误码/文案并给出明确处理指引，不按名称前缀批量删除 Key，避免误删用户其它 Key。
+        if matches!(error.upstream_code, Some(-15110 | -15100))
+            || error.message.contains("上限")
+            || error.message.to_ascii_lowercase().contains("limit")
+        {
+            error.code = Some("inkstone_key_limit".to_string());
+            error.message = format!(
+                "端砚控制台 API Key 数量已达上限（每账号最多 10 把）：请前往端砚控制台 {} 删除不用的 Key，或在插件中粘贴已有 API Key 后重试",
+                endpoints::CONSOLE
+            );
         }
         return Err(error);
     }

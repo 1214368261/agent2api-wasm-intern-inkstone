@@ -839,7 +839,7 @@ pub fn forward(params: &mut Value) -> Result<()> {
         let hint = if account::api_key(secret).is_empty() {
             "请重新登录或粘贴 uaa-token"
         } else {
-            "当前账号只有 API Key：请在插件设置中把通道切换为 API Key 通道，或重新登录以获取 uaa-token"
+            "当前账号只有 API Key：请在插件设置中把通道切换为 API Key 通道或自动模式，或重新登录以获取 uaa-token"
         };
         return Err(Error::http(
             401,

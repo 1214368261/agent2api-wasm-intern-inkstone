@@ -4,10 +4,12 @@
 //! - `client`（默认）：网页登录态（uaa-token + ssoUid）直连客户端协议
 //!   `/api/orbit/v1/local-agent/*`，单价更低，支持 messages/tools/thinking/图片；
 //! - `api_key`：Token Plan API Key 转发 OpenAI 兼容 `/v1/chat/completions`，
-//!   支持图片预检、每月免费墨点签到与 `intern-decision-4b`（SystemOne）。
+//!   支持图片预检、每月免费墨点签到与 `intern-decision-4b`（SystemOne）；
+//! - `auto`：优先客户端通道，登录态缺失或过期时自动降级到 API Key 通道。
 //!
 //! 登录方式：手机号验证码、粘贴 uaa-token / API Key / Cookie / 账号 JSON、
-//! 官方登录页 OAuth。以 uaa-token 登录时会自动通过官方接口创建并保存一把 API Key。
+//! 官方登录页 OAuth。登录只保存凭据，首次使用 API Key 通道或 `intern-decision-4b`
+//! 时才按需创建并保存一把 API Key。
 
 mod account;
 mod api;
@@ -127,17 +129,13 @@ fn admin(params: &Value) -> Result<Value> {
     }
 }
 
-/// 根据当前通道选择要返回给宿主的凭据（API Key 通道优先返回 API Key）。
+/// 根据实际生效的通道选择要返回给宿主的凭据（API Key 通道优先返回 API Key）。
+///
+/// API Key 通道下若账号只有 uaa-token，会按需创建并写回一把 API Key。
 fn token_ensure() -> Result<Value> {
-    if settings::is_api_key() {
-        let record = account::current()?;
-        let key = account::api_key(&record["secret"]);
-        if key.is_empty() {
-            return Err(Error::http(
-                401,
-                "API Key 通道需要 API Key：请重新登录以获取 uaa-token 后按需创建，或粘贴已有 API Key",
-            ));
-        }
+    let record = account::current()?;
+    if account::resolve_channel_with(Some(&record)) == settings::CHANNEL_API_KEY {
+        let (key, _) = account::ensure_api_key(&record)?;
         return Ok(json!(key));
     }
     Ok(json!(account::ensure()?))
@@ -164,10 +162,28 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
         "checkin.claim" | "claim" => checkin::claim(),
         "claim.status" => checkin::status(),
         "conversation" => {
-            if settings::is_api_key() {
-                api_chat::forward(params)?;
-            } else {
-                chat::forward(&mut params)?;
+            match settings::channel().as_str() {
+                settings::CHANNEL_API_KEY => api_chat::forward(params)?,
+                settings::CHANNEL_AUTO => {
+                    // 自动模式：登录态可用时优先客户端通道；不可用或已过期时降级到 API Key 通道。
+                    let record = account::current()?;
+                    if account::client_ready(&record["secret"]) {
+                        match chat::forward(&mut params) {
+                            Ok(()) => {}
+                            Err(error)
+                                if error.code.as_deref() == Some("intern_inkstone_uaa_expired")
+                                    && params.get("body").is_some() =>
+                            {
+                                // 失败发生在取走请求体之前（如账号校验阶段），可安全降级重试。
+                                api_chat::forward(params)?;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        api_chat::forward(params)?;
+                    }
+                }
+                _ => chat::forward(&mut params)?,
             }
             Ok(Value::Null)
         }
@@ -187,13 +203,15 @@ fn handle(method: &str, mut params: Value) -> Result<Value> {
         )),
         "error.policy" => {
             let status = params["status"].as_u64().unwrap_or(0);
+            let api_key_channel = account::resolved_channel() == settings::CHANNEL_API_KEY;
             Ok(json!({
-                "stop": settings::is_api_key() && matches!(status, 401 | 402 | 403)
+                "stop": api_key_channel && matches!(status, 401 | 402 | 403)
             }))
         }
         "retry.decision" => {
             let status = params["status"].as_u64().unwrap_or(0);
-            if settings::is_api_key() && !matches!(status, 429 | 500 | 502 | 503 | 504) {
+            let api_key_channel = account::resolved_channel() == settings::CHANNEL_API_KEY;
+            if api_key_channel && !matches!(status, 429 | 500 | 502 | 503 | 504) {
                 Ok(json!({ "action": "stop", "reason": "端砚请求失败，不自动重试" }))
             } else {
                 Ok(json!({ "action": "default" }))

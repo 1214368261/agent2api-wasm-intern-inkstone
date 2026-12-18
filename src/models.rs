@@ -101,9 +101,9 @@ fn boot_rows() -> Vec<Value> {
     rows
 }
 
-/// 元数据里的默认模型清单：跟随当前通道设置。
+/// 元数据里的默认模型清单：跟随实际生效的通道。
 pub fn default_models() -> Vec<Value> {
-    if settings::channel() == settings::CHANNEL_API_KEY {
+    if account::resolved_channel() == settings::CHANNEL_API_KEY {
         boot_rows()
     } else {
         client_fallback_models()
@@ -164,10 +164,31 @@ fn outcome(mut list: Value, refreshed: bool, message: Option<String>) -> Value {
     list
 }
 
+/// 自动模式下补充可读提示，让用户知道当前实际使用的通道与降级情况。
+fn annotate_auto(mut value: Value) -> Value {
+    if settings::channel() != settings::CHANNEL_AUTO {
+        return value;
+    }
+    let channel = value["meta"]["channel"].as_str().unwrap_or(settings::CHANNEL_CLIENT);
+    let note = if channel == settings::CHANNEL_API_KEY {
+        "自动模式：客户端登录态不可用，已降级到 API Key 通道（按 API Key 单价计费）"
+    } else {
+        "自动模式：当前使用客户端协议通道"
+    };
+    if value.get("message").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
+        value["message"] = json!(note);
+    }
+    value
+}
+
 /// 读取模型清单。两条通道都在缓存缺失、通道不匹配或过期时尝试实时拉取，
 /// 失败或无账号上下文时保留现有清单/内置兜底。
 pub fn list(params: &Value) -> Result<Value> {
-    let channel = settings::channel();
+    list_inner(params).map(annotate_auto)
+}
+
+fn list_inner(params: &Value) -> Result<Value> {
+    let channel = account::resolved_channel();
     let cached = cached_or_fallback(&channel);
     let age = sdk::now().saturating_sub(cached["meta"]["refreshed_at"].as_i64().unwrap_or(0));
     if cached["meta"]["remote"] == true && (0..TTL_MS).contains(&age) {
@@ -233,7 +254,11 @@ fn api_list(rows: Vec<Value>) -> Value {
 
 /// 强制或按 TTL 刷新当前通道的模型目录。
 pub fn refresh(params: &Value) -> Result<Value> {
-    let channel = settings::channel();
+    refresh_inner(params).map(annotate_auto)
+}
+
+fn refresh_inner(params: &Value) -> Result<Value> {
+    let channel = account::resolved_channel();
     let previous = cached_or_fallback(&channel);
     if params["force"].as_bool() != Some(true) {
         let age = sdk::now().saturating_sub(previous["meta"]["refreshed_at"].as_i64().unwrap_or(0));

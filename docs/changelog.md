@@ -5,6 +5,13 @@
 
 ---
 
+## 0.0.3
+
+- 新增 `channel=auto` 自动模式：优先客户端协议通道；账号缺少 `uaa-token`、JWT 已过期或客户端登录态不可用时自动降级到 API Key 通道（按 API Key 单价计费），模型清单附加当前通道/降级提示。
+- 额度与账号校验请求（`users/validate`、`credits/balance`、`credits/packages`）先以 `Authorization: Bearer` 请求，被判未授权（401 / A0211 / -10002）时自动回退 `Cookie: uaa-token=...` 重试一次。
+- API Key 创建遇到数量上限（`-15110` / 文案含“上限”/“limit”）时不再只提示“手动粘贴”，而是给出明确错误码 `inkstone_key_limit` 与控制台清理指引；不按名称前缀批量删除 Key；重名错误码兼容 `-15109` / `-15108`。
+- 优化设置项文案：通道说明写清两套上游端点、价格差异与自动模式降级规则。
+
 ## 0.0.2
 
 - 已在宿主中完成验证，`wasm.json` 的 `verified` 置为 `true`。

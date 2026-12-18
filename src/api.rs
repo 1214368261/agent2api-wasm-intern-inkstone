@@ -135,12 +135,34 @@ fn envelope_error(status: u16, payload: &Value) -> Option<Error> {
     None
 }
 
-/// 控制台 Web 接口：uaa-token 放 Bearer 头（额度接口只认 Bearer）。
+/// 控制台 Web 接口：先以 Bearer 头携带 uaa-token；若被判未授权（401 / A0211 / -10002），
+/// 再回退为 `Cookie: uaa-token=...` 重试一次（部分线路或代理只认 Cookie）。
 pub fn web_get(path: &str, uaa: &str) -> Result<Value> {
+    let bearer = json!({
+        "Authorization": format!("Bearer {uaa}"),
+        "Accept": "application/json"
+    });
+    match web_get_with(path, bearer) {
+        Err(error)
+            if error.code.as_deref() == Some("intern_inkstone_uaa_expired")
+                || error.status == Some(401) =>
+        {
+            let cookie = json!({
+                "Cookie": format!("uaa-token={uaa}"),
+                "Accept": "application/json"
+            });
+            web_get_with(path, cookie)
+        }
+        other => other,
+    }
+}
+
+/// 用给定请求头请求控制台 Web 接口并解析 `data` 信封。
+fn web_get_with(path: &str, headers: Value) -> Result<Value> {
     let response = http::open_timeout(
         "GET",
         &format!("{WEB_BASE}{path}"),
-        json!({ "Authorization": format!("Bearer {uaa}"), "Accept": "application/json" }),
+        headers,
         None,
         20_000,
     )?;

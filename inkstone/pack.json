@@ -1,0 +1,20 @@
+{
+  "id": "agent2api-wasm-intern-inkstone",
+  "name": "书生·端砚",
+  "description": "书生·端砚 Token Plan：OpenAI 兼容聊天、模型目录、墨点额度、每月免费墨点领取与图片预检。",
+  "version": "0.1.0",
+  "protocol": 1,
+  "license": "MIT",
+  "providers": [
+    {
+      "id": "intern-inkstone",
+      "label": "书生·端砚",
+      "order": 100,
+      "default_enabled": true
+    }
+  ],
+  "entry": {
+    "wasm32-unknown-unknown": "intern-inkstone.wasm"
+  },
+  "icons": "assets"
+}

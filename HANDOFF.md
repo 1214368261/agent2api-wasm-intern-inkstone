@@ -25,7 +25,7 @@ v0.5.0 把原先两个独立插件整合为**单一 Provider** `intern-inkstone-
 ## 2. 怎么跑起来
 
 ```bash
-cd inkstone
+cd /e/project/agent2api-plugin
 CARGO_TARGET_DIR=D:/a2a_build/intern-inkstone-target \
   cargo build --release --target wasm32-unknown-unknown
 ```

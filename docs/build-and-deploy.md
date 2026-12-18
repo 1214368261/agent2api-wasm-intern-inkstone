@@ -25,7 +25,7 @@
 ## 2. 编译
 
 ```bash
-cd "E:/project/agent2api-plugin/inkstone"
+cd "E:/project/agent2api-plugin"
 CARGO_TARGET_DIR=D:/a2a_build/intern-inkstone-target \
   cargo build --release --target wasm32-unknown-unknown
 ```
@@ -41,7 +41,7 @@ CARGO_TARGET_DIR=D:/a2a_build/intern-inkstone-target \
 ## 3. 打包
 
 ```bash
-cd "E:/project/agent2api-plugin/inkstone"
+cd "E:/project/agent2api-plugin"
 cp "D:/a2a_build/intern-inkstone-target/wasm32-unknown-unknown/release/agent2api_wasm_intern_inkstone.wasm" dist/intern_inkstone.wasm
 mkdir -p dist/pkg/assets dist/pkg/licenses
 cp pack.json wasm.json dist/intern_inkstone.wasm dist/pkg/
@@ -56,7 +56,7 @@ cp licenses/agent2api-wasm-sdk-AGPL-3.0.txt dist/pkg/licenses/
 ```bash
 python - <<'PY'
 import zipfile, hashlib, os
-root = r"E:/project/agent2api-plugin/inkstone"
+root = r"E:/project/agent2api-plugin"
 pkg = os.path.join(root, "dist", "pkg")
 zp = os.path.join(root, "dist", "agent2api-wasm-intern-inkstone-0.0.1-wasm32-unknown-unknown.zip")
 with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
@@ -75,7 +75,7 @@ PY
 自检：
 
 ```bash
-python -c "d=open(r'E:/project/agent2api-plugin/inkstone/dist/intern_inkstone.wasm','rb').read(); print(len(d), 'wasi' , d.count(b'wasi'), 'a2a_call', d.count(b'a2a_call'))"
+python -c "d=open(r'E:/project/agent2api-plugin/dist/intern_inkstone.wasm','rb').read(); print(len(d), 'wasi' , d.count(b'wasi'), 'a2a_call', d.count(b'a2a_call'))"
 ```
 
 期望 `wasi 0`、`a2a_call 1`（零 WASI 是硬要求）。

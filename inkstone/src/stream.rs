@@ -77,8 +77,9 @@ fn handle_event(
         sdk::stream_bytes(b"data: [DONE]\n\n")?;
         return Ok(true);
     }
-    let value: Value = serde_json::from_str(data)
+    let mut value: Value = serde_json::from_str(data)
         .map_err(|_| Error::http(502, "端砚流式事件不是有效 JSON"))?;
+    normalize_usage(&mut value);
     if errors::failed(&value) {
         let error = errors::upstream(200, &value, protected);
         if *started {
@@ -109,15 +110,69 @@ fn handle_event(
         sdk::stream_head(200)?;
         *started = true;
     }
-    sdk::stream_bytes(format!("data: {data}\n\n").as_bytes())?;
+    let out = serde_json::to_string(&value).unwrap_or_else(|_| data.to_string());
+    sdk::stream_bytes(format!("data: {out}\n\n").as_bytes())?;
     Ok(false)
 }
 
+/// 把上游用法字段归一化成宿主认识的 OpenAI 形状。
+///
+/// DeepSeek 风格上游用 `prompt_cache_hit_tokens` / `cache_read_tokens` 表示命中
+/// 缓存的输入 token，而宿主日志只读 `prompt_tokens_details.cached_tokens`；
+/// 不补这一层时，即使上游命中了缓存，宿主也会显示为“没有缓存”。
+fn normalize_usage(value: &mut Value) {
+    if !value["usage"].is_object() {
+        return;
+    }
+    let usage = &mut value["usage"];
+    let cached = [
+        usage.pointer("/prompt_tokens_details/cached_tokens"),
+        usage.pointer("/input_tokens_details/cached_tokens"),
+        usage.get("cached_tokens"),
+        usage.get("prompt_cache_hit_tokens"),
+        usage.get("cache_read_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_i64)
+    .filter(|count| *count >= 0)
+    .max();
+    if let Some(count) = cached {
+        if !usage["prompt_tokens_details"].is_object() {
+            usage["prompt_tokens_details"] = json!({});
+        }
+        usage["prompt_tokens_details"]["cached_tokens"] = json!(count);
+    }
+    let thought = [
+        usage.pointer("/completion_tokens_details/reasoning_tokens"),
+        usage.get("reasoning_tokens"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_i64)
+    .filter(|count| *count >= 0)
+    .max();
+    if let Some(count) = thought {
+        if !usage["completion_tokens_details"].is_object() {
+            usage["completion_tokens_details"] = json!({});
+        }
+        usage["completion_tokens_details"]["reasoning_tokens"] = json!(count);
+    }
+    if let Some((prompt, completion)) = usage["prompt_tokens"]
+        .as_i64()
+        .zip(usage["completion_tokens"].as_i64())
+    {
+        let current = usage["total_tokens"].as_i64().unwrap_or(0);
+        usage["total_tokens"] = json!(current.max(prompt.saturating_add(completion)));
+    }
+}
+
 /// 把非流式 chat completion 改写成 SSE 分片，兼容忽略 `stream` 的上游。
-fn json_chunks(value: Value, protected: &[String]) -> Result<()> {
+fn json_chunks(mut value: Value, protected: &[String]) -> Result<()> {
     if errors::failed(&value) {
         return Err(errors::upstream(200, &value, protected));
     }
+    normalize_usage(&mut value);
     let choices = value["choices"].as_array().cloned().unwrap_or_default();
     if choices.is_empty() {
         return Err(Error::http(502, "端砚模型响应缺少 choices"));
@@ -146,4 +201,41 @@ fn json_chunks(value: Value, protected: &[String]) -> Result<()> {
     }
     sdk::stream_bytes(b"data: [DONE]\n\n")?;
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::normalize_usage;
+    use agent2api_wasm_sdk::json;
+
+    #[test]
+    fn deepseek_cache_hit_tokens_become_cached_tokens() {
+        let mut value = json!({
+            "usage": {
+                "prompt_tokens": 80,
+                "completion_tokens": 20,
+                "total_tokens": 100,
+                "prompt_cache_hit_tokens": 64,
+                "prompt_cache_miss_tokens": 16
+            }
+        });
+        normalize_usage(&mut value);
+        assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], json!(64));
+        assert_eq!(value["usage"]["total_tokens"], json!(100));
+    }
+
+    #[test]
+    fn existing_cached_tokens_are_kept_and_totals_fixed() {
+        let mut value = json!({
+            "usage": {
+                "prompt_tokens": 30,
+                "completion_tokens": 10,
+                "prompt_tokens_details": { "cached_tokens": 12 },
+                "reasoning_tokens": 5
+            }
+        });
+        normalize_usage(&mut value);
+        assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], json!(12));
+        assert_eq!(value["usage"]["completion_tokens_details"]["reasoning_tokens"], json!(5));
+        assert_eq!(value["usage"]["total_tokens"], json!(40));
+    }
 }

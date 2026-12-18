@@ -1,154 +1,185 @@
-//! 墨点额度：余额、5 小时 / 7 天窗口、墨点包到期信息。
-//!
-//! 数据来自控制台 `credits/balance` 与 `credits/packages`，用 `Bearer uaa-token` 认证。
-//! 只有 API Key 的账号无法查询额度，此时返回 `reachable:false` 并说明原因，不伪造读数。
+//! 墨点额度：5 小时 / 7 天限速窗口与月度免费包（真实额度）。
 
-use agent2api_wasm_sdk::{json, Error, Result, Value};
+use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
 
-use crate::{account, client, endpoints, util};
+use crate::{account, api, PROVIDER_ID};
+
+fn fmt_number(value: f64) -> String {
+    let rounded = (value * 1000.0).round() / 1000.0;
+    if rounded.fract() == 0.0 {
+        format!("{}", rounded as i64)
+    } else {
+        let text = format!("{rounded:.3}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn window_row(
+    key: &str,
+    label: &str,
+    used: f64,
+    limit: f64,
+    remaining: f64,
+    resets_at: Option<i64>,
+) -> Value {
+    let used_percent = if limit > 0.0 {
+        (used / limit * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let remaining_percent = if limit > 0.0 {
+        (100.0 - used_percent).clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    let mut row = json!({
+        "name": label,
+        "label": label,
+        "window": key,
+        "key": key,
+        "unit": "墨点",
+        "amount": used,
+        "used": used_percent,
+        "limit": limit,
+        "remaining": remaining,
+        "remainingPercent": remaining_percent,
+        "display": format!("{} / {} 墨点", fmt_number(used), fmt_number(limit)),
+    });
+    if let Some(at) = resets_at {
+        row["resetsAt"] = json!(at);
+    }
+    row
+}
+
+pub fn sources(report: &Value) -> Value {
+    let mut rows = Vec::new();
+    for window in report["windows"].as_array().into_iter().flatten() {
+        let Some(remaining) = window["remaining"].as_f64() else {
+            continue;
+        };
+        rows.push(json!({
+            "id": window["key"].as_str().unwrap_or(""),
+            "provider": PROVIDER_ID,
+            "label": window["label"].as_str().unwrap_or(""),
+            "unit": "墨点",
+            "remaining": remaining,
+            "total": window["limit"].as_f64(),
+            "used": window["amount"].as_f64(),
+            "unlimited": false,
+        }));
+    }
+    Value::Array(rows)
+}
+
+pub fn sources_action(params: &Value) -> Value {
+    let payload = &params["payload"];
+    let report = payload.get("report").unwrap_or(payload);
+    sources(report)
+}
 
 pub fn query() -> Result<Value> {
-    let current = account::current()?;
-    let Some(cookie) = current.cookie() else {
+    let record = sdk::account()?;
+    let secret = &record["secret"];
+    let uaa = account::uaa_token(secret);
+    let name = api::text_field(secret, &["name"]);
+    if uaa.is_empty() {
         return Ok(json!({
-            "provider": endpoints::PROVIDER,
-            "plan": "墨点计划 (Token Plan)",
+            "provider": PROVIDER_ID,
             "unit": "墨点",
-            "windows": [],
+            "plan": "TokenPlan",
             "reachable": false,
-            "message": "此账号只有 API Key，未提供控制台 Cookie，无法查询额度与签到"
+            "windows": [],
+            "warnings": [],
+            "message": "当前账号只有 API Key，未提供 uaa-token / 控制台 Cookie，无法查询额度与签到",
+            "quotaSources": []
         }));
-    };
-    let uaa = account::cookie_value(&cookie, "uaa-token").ok_or_else(|| {
-        Error::http(401, "端砚 Cookie 中缺少 uaa-token").with_code("inkstone_auth")
-    })?;
-    let protected = current.protected();
-    let balance = client::bearer_json("GET", endpoints::BALANCE, &uaa, None, &protected)?;
-    let packages = client::bearer_json(
-        "GET",
-        &format!("{}?page=1&page_size=20", endpoints::PACKAGES),
-        &uaa,
-        None,
-        &protected,
-    )
-    .unwrap_or(Value::Null);
+    }
+    let who = api::validate_uaa(&uaa)?;
+    // 额度查询是周期性动作，顺手把到期天数同步进账号公开视图。
+    let _ = account::sync_public_view(&record);
+    let balance = api::balance(&uaa)?;
+    let packages = api::packages(&uaa).ok();
+    account::unchanged(&record)?;
 
     let mut windows = Vec::new();
     for (key, label) in [("5h", "5 小时窗口"), ("7d", "7 天窗口")] {
-        let window = &balance["usage_windows"][key];
-        if !window.is_object() || window["enabled"].as_bool() == Some(false) {
+        let item = &balance["usage_windows"][key];
+        if item["enabled"].as_bool() == Some(false) {
             continue;
         }
-        let limit = util::number(&window["limit_credits"]);
-        let remaining = util::number(&window["remaining_credits"]);
-        let used = util::number(&window["used_credits"]).or_else(|| {
-            limit
-                .zip(remaining)
-                .map(|(limit, remaining)| (limit - remaining).max(0.0))
-        });
-        let Some(limit) = limit else { continue };
-        let remaining = remaining.unwrap_or((limit - used.unwrap_or(0.0)).max(0.0));
-        let spent = used.unwrap_or((limit - remaining).max(0.0));
-        let resets_at = util::timestamp(&window["next_recover_at"]);
-        windows.push(json!({
-            "name": label,
-            "label": label,
-            "balance": remaining,
-            "remaining": remaining,
-            "total": limit,
-            "amount": spent,
-            "limit": limit,
-            "used": used,
-            "display": format!(
-                "{} / {} 墨点",
-                util::display(Some(spent)),
-                util::display(Some(limit))
-            ),
-            "unit": "墨点",
-            "aside": false,
-            "resetAt": resets_at,
-            "resetsAt": resets_at
-        }));
+        let limit = api::num_value(&item["limit_credits"]).unwrap_or(0.0);
+        let used = api::num_value(&item["used_credits"]).unwrap_or(0.0);
+        let remaining =
+            api::num_value(&item["remaining_credits"]).unwrap_or((limit - used).max(0.0));
+        if limit <= 0.0 && used <= 0.0 {
+            continue;
+        }
+        let resets = item["next_recover_at"]
+            .as_str()
+            .and_then(api::parse_beijing_ms);
+        windows.push(window_row(key, label, used, limit, remaining, resets));
     }
 
-    let mut credits = Vec::new();
-    for (index, package) in packages_list(&packages).iter().enumerate() {
-        let status = util::text(package, &["status"]);
-        if !status.is_empty()
-            && !matches!(status.as_str(), "available" | "unused" | "active" | "valid")
-        {
-            continue;
-        }
-        let Some(remaining) = util::number(&package["remaining_credits"]) else {
-            continue;
-        };
-        if remaining <= 0.0 {
-            continue;
-        }
-        let total = util::number(&package["total_credits"]);
-        let name = {
-            let name = util::text(package, &["remark", "remark_en", "name", "packageName"]);
-            if name.is_empty() {
-                "墨点包".to_string()
-            } else {
-                name
+    let mut plan = String::from("TokenPlan");
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(payload) = &packages {
+        let list = payload["packages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let pkg = list
+            .iter()
+            .find(|pkg| pkg["status"].as_str() == Some("available"))
+            .or_else(|| list.first());
+        if let Some(pkg) = pkg {
+            let total = api::num_value(&pkg["total_credits"]).unwrap_or(0.0);
+            let remaining = api::num_value(&pkg["remaining_credits"]).unwrap_or(0.0);
+            let used = (total - remaining).max(0.0);
+            let resets = pkg["current_cycle"]["end_at"]
+                .as_str()
+                .and_then(api::parse_beijing_ms);
+            let label = pkg["remark"]
+                .as_str()
+                .map(str::trim)
+                .filter(|label| !label.is_empty() && label.chars().count() <= 64)
+                .unwrap_or("月度免费包");
+            windows.push(window_row(
+                "monthly", label, used, total, remaining, resets,
+            ));
+            if total > 0.0 {
+                plan = format!("TokenPlan · {} 墨点/月", fmt_number(total));
             }
-        };
-        credits.push(json!({
-            "id": format!("package:{index}"),
-            "name": name,
-            "remain": remaining,
-            "total": total,
-            "used": total.map(|total| (total - remaining).max(0.0)),
-            "expireAt": util::timestamp(&package["current_cycle"]["end_at"])
-                .or_else(|| util::timestamp(&package["expires_at"])),
-            "unit": "墨点"
-        }));
+        }
+    } else {
+        warnings.push("墨点包读取失败，仅显示限速窗口".to_string());
     }
-
-    let available = util::number(&balance["available_credits"]).unwrap_or(0.0);
+    if windows.is_empty() {
+        return Err(
+            Error::http(502, "端砚额度接口没有返回可用读数，未按零额度处理")
+                .with_code("intern_inkstone_usage_empty"),
+        );
+    }
+    let user = ["wechatName", "phone", "username", "email"]
+        .iter()
+        .find_map(|key| {
+            who.get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })
+        .unwrap_or(name.as_str())
+        .to_string();
     let mut report = json!({
-        "provider": endpoints::PROVIDER,
-        "plan": "墨点计划 (Token Plan)",
+        "provider": PROVIDER_ID,
         "unit": "墨点",
-        "available": available,
-        "reachable": true,
+        "plan": plan,
+        "user": user,
         "windows": windows,
-        "credits": credits,
-        "packages": [],
-        "updatedAt": util::now()?,
-        "message": "额度与墨点包来自端砚官方接口；缺少读数时留空，不估算。"
+        "warnings": warnings,
     });
+    if let Some(available) = api::num_value(&balance["available_credits"]) {
+        report["available"] = json!(available);
+    }
     report["quotaSources"] = sources(&report);
     Ok(report)
-}
-
-/// 把额度报告里的可计数余额汇总成宿主的 quotaSources。
-pub fn sources(report: &Value) -> Value {
-    let mut out = Vec::new();
-    if let Some(remaining) = util::number(&report["available"]) {
-        out.push(json!({
-            "id": "ink",
-            "provider": endpoints::PROVIDER,
-            "label": "可用墨点",
-            "remaining": remaining,
-            "total": null,
-            "used": null,
-            "unit": "墨点",
-            "unlimited": false
-        }));
-    }
-    json!(out)
-}
-
-fn packages_list(value: &Value) -> Vec<Value> {
-    if let Some(array) = value.as_array() {
-        return array.clone();
-    }
-    for key in ["packages", "items", "list"] {
-        if let Some(array) = value.get(key).and_then(Value::as_array) {
-            return array.clone();
-        }
-    }
-    Vec::new()
 }

@@ -2,3 +2,6 @@
 target/
 *.wasm
 *.zip
+dist/
+
+.v2c/

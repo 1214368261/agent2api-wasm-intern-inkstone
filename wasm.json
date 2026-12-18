@@ -16,11 +16,15 @@
     "login.sms.v1",
     "login.captcha.aliyun.v1",
     "state.v1",
-    "errors.v1"
+    "errors.v1",
+    "sessions.v1",
+    "settings.v1",
+    "settings.schema.v1"
   ],
   "origins": [
     "https://discovery.intern-ai.org.cn",
-    "https://sso.openxlab.org.cn"
+    "https://sso.openxlab.org.cn",
+    "https://discovery-api.intern-ai.org.cn"
   ],
   "memory_mib": 128,
   "concurrency": 8

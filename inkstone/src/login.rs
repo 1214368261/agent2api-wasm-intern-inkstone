@@ -1,128 +1,560 @@
-//! 登录流程：系统浏览器 SSO + 回调地址换码 + 手工粘贴。
-//!
-//! 端砚的登录态是网页 Cookie（`uaa-token`），由 OpenXLab SSO 下发；宿主只会
-//! 为官方内置 provider 读取内嵌窗口 Cookie，第三方插件拿不到，因此：
-//! - 主路径：系统浏览器打开 SSO，回跳地址保留 `code`，用户粘贴完整地址，
-//!   插件调用 `/api/user-center/v1/users/auth` 换 token，再交给 `account::normalize`
-//!   校验身份并创建 API Key。
-//! - 兜底：直接粘贴 Cookie 或 API Key。
+//! 登录：手机号验证码（OpenXLab SSO + 阿里云人机验证）、声明式凭据粘贴入口
+//! （uaa-token / API Key / 控制台 Cookie / 账号 JSON）与官方登录页 OAuth。
+//! 以 uaa-token 登录成功后自动通过控制台接口创建一把 API Key，一并保存。
 
-use agent2api_wasm_sdk::{self as sdk, json, Error, Result, Value};
+use agent2api_wasm_sdk::{
+    self as sdk, http, json,
+    login::sms::{self, Config, CountryCode},
+    state::{Scope, Snapshot},
+    Error, Result, Value,
+};
 
-use crate::{account, endpoints};
+use crate::{account, api, client, endpoints, settings, util};
 
-/// 登录方式列表。methodIndex 2 为内嵌窗口，0/1 为手工表单。
+const STATE_KEY: &str = "intern-inkstone-sms";
+const STATE_SCHEMA: u32 = 1;
+const TTL_MS: i64 = 600_000;
+const RESEND_SECONDS: u64 = 60;
+const CODE_TTL_SECONDS: u64 = 300;
+const CAPTCHA_TTL_MS: i64 = 180_000;
+const MAX_ATTEMPTS: u64 = 5;
+const SMS_METHOD_INDEX: u64 = 0;
+const CREDENTIAL_METHOD_INDEX: u64 = 1;
+const OAUTH_METHOD_INDEX: u64 = 2;
+
 pub fn methods(locale: &str) -> Value {
-    let instructions = if locale.starts_with("zh") {
-        "登录成功后浏览器会停在一段 JSON 文本页，地址栏里带着 ?code=；把整条地址复制粘贴回面板的授权链接框，插件会自动换取登录态并创建 API Key。也可改用手工粘贴 Cookie 或 API Key。"
-    } else {
-        "After signing in, the browser lands on a JSON page whose address bar carries ?code=; paste that full URL back into the authorization-link field and the plugin exchanges it for a session and creates an API key. You can also paste a cookie or API key."
+    let (
+        sms_label,
+        phone_label,
+        phone_placeholder,
+        api_label,
+        api_instructions,
+        field_label,
+        placeholder,
+    ) = match locale {
+        "en" => (
+            "Sign in with SMS code",
+            "Phone number",
+            "11-digit mainland China mobile number",
+            "Paste uaa-token / API Key / Cookie / account JSON",
+            "Paste the InkStone web login token (browser cookie uaa-token on .openxlab.org.cn, starts with eyJ...), an API key (sk-...), a console cookie, or an exported account JSON. A new phone number must first register at https://discovery.intern-ai.org.cn. Logins with uaa-token automatically create and save an API key.",
+            "Credential",
+            "eyJ... / sk-... / uaa-token=... / JSON",
+        ),
+        "zh-Hant" => (
+            "手機簡訊驗證碼登入",
+            "手機號碼",
+            "11 位中國大陸手機號碼",
+            "貼上 uaa-token / API Key / Cookie / 帳號 JSON",
+            "貼上書生·端硯的網頁登入令牌（瀏覽器 Cookie .openxlab.org.cn 裡的 uaa-token，eyJ 開頭）、API Key（sk- 開頭）、控制台 Cookie 或匯出的帳號 JSON。以 uaa-token 登入時會自動建立並儲存一把 API Key。",
+            "憑據",
+            "eyJ... / sk-... / uaa-token=... / JSON",
+        ),
+        _ => (
+            "手机号验证码登录",
+            "手机号",
+            "11 位中国大陆手机号",
+            "粘贴 uaa-token / API Key / Cookie / 账号 JSON",
+            "粘贴书生·端砚的网页登录令牌（浏览器 Cookie .openxlab.org.cn 里的 uaa-token，eyJ 开头）、API Key（sk- 开头）、控制台 Cookie 或导出的账号 JSON。新手机号需先到 https://discovery.intern-ai.org.cn 注册。以 uaa-token 登录时只保存登录态；首次使用 API Key 通道或 intern-decision-4b 时会按需创建并保存一把 API Key。",
+            "凭据",
+            "eyJ... / sk-... / uaa-token=... / JSON",
+        ),
     };
+    let sms_method = sms::method(
+        SMS_METHOD_INDEX,
+        sms_label,
+        Config {
+            phone_label: phone_label.into(),
+            phone_placeholder: phone_placeholder.into(),
+            country_codes: vec![CountryCode {
+                value: "86".into(),
+                label: "+86".into(),
+            }],
+            phone_min_length: 11,
+            phone_max_length: 11,
+            code_min_length: 6,
+            code_max_length: 6,
+            resend_after_seconds: RESEND_SECONDS,
+            expires_after_seconds: CODE_TTL_SECONDS,
+        },
+    );
+    let (oauth_label, oauth_instructions) = if locale == "en" {
+        (
+            "Sign in with official login page",
+            "After signing in, the browser lands on a JSON page whose address bar carries ?code=; paste that full URL back into the authorization-link field and the plugin exchanges it for a session and creates an API key.",
+        )
+    } else {
+        (
+            "使用官方登录页",
+            "登录成功后浏览器会停在一段 JSON 文本页，地址栏里带着 ?code=；把整条地址复制粘贴回面板的授权链接框，插件会自动换取登录态并创建 API Key。",
+        )
+    };
+    json!({ "loginUrl": endpoints::LOGIN_URL, "methods": [
+        sms_method,
+        {
+            "methodIndex": CREDENTIAL_METHOD_INDEX,
+            "type": "api",
+            "label": api_label,
+            "instructions": api_instructions,
+            "prompts": [
+                {
+                    "key": "credentialText",
+                    "type": "text",
+                    "label": field_label,
+                    "secret": true,
+                    "placeholder": placeholder
+                }
+            ]
+        },
+        {
+            "methodIndex": OAUTH_METHOD_INDEX,
+            "type": "oauth",
+            "label": oauth_label,
+            "instructions": oauth_instructions,
+            "localOnly": false,
+            "manualCallback": true,
+            "callbackInput": "url",
+            "browserMode": "choice",
+            "embeddedOnly": false,
+            "desktopOnly": false,
+            "validatesCallback": true
+        }
+    ] })
+}
+
+fn flow(params: &Value) -> Result<String> {
+    params["flow"]
+        .as_str()
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 256
+                && !value.chars().any(char::is_control)
+        })
+        .map(String::from)
+        .ok_or_else(|| {
+            Error::http(400, "主程序未提供可信的书生·端砚登录流程")
+                .with_code("login_flow_required")
+        })
+}
+
+fn load() -> Result<Snapshot> {
+    let state = sdk::state::get(Scope::Login, STATE_KEY, STATE_SCHEMA)?;
+    if !state.compatible {
+        return Err(Error::http(
+            409,
+            "书生·端砚登录状态版本已变化，请重新发起",
+        ));
+    }
+    Ok(state)
+}
+
+fn write(previous: &Snapshot, value: Value) -> Result<()> {
+    if !sdk::state::compare_exchange(
+        Scope::Login,
+        STATE_KEY,
+        STATE_SCHEMA,
+        previous.revision,
+        value,
+        TTL_MS,
+    )? {
+        return Err(Error::http(
+            409,
+            "书生·端砚登录状态已变化，未覆盖新的步骤",
+        ));
+    }
+    Ok(())
+}
+
+fn save(previous: &Snapshot, value: Value) -> Result<()> {
+    if previous.value["deadline"]
+        .as_i64()
+        .is_some_and(|at| at <= sdk::now())
+    {
+        let _ = sdk::state::compare_exchange(
+            Scope::Login,
+            STATE_KEY,
+            STATE_SCHEMA,
+            previous.revision,
+            json!({ "phase": "cancelled" }),
+            TTL_MS,
+        );
+        return Err(Error::http(
+            409,
+            "书生·端砚登录已过期，未保存迟到结果",
+        ));
+    }
+    write(previous, value)
+}
+
+fn nonce() -> Result<String> {
+    api::random_hex(16)
+}
+
+fn valid_phone(phone: &str) -> bool {
+    phone.len() == 11
+        && phone.starts_with('1')
+        && phone.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn ticket_matches(stored: &Value, provided: &Value) -> bool {
+    let Some(stored) = stored.as_str().filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    provided.as_object().is_some_and(|object| object.len() == 1)
+        && provided["id"].as_str() == Some(stored)
+}
+
+fn live(state: &Snapshot) -> Result<()> {
+    if matches!(state.value["phase"].as_str(), Some("cancelled" | "done"))
+        || state.value["deadline"]
+            .as_i64()
+            .is_none_or(|at| at <= sdk::now())
+    {
+        return Err(Error::http(
+            409,
+            "书生·端砚登录已结束或过期，请重新发起",
+        ));
+    }
+    Ok(())
+}
+
+fn reserve(previous: &Snapshot, mut value: Value, phase: &str) -> Result<Snapshot> {
+    let marker = nonce()?;
+    value["phase"] = json!(phase);
+    value["marker"] = json!(marker);
+    save(previous, value)?;
+    let reserved = load()?;
+    if reserved.value["marker"].as_str() != Some(marker.as_str())
+        || reserved.value["phase"].as_str() != Some(phase)
+    {
+        return Err(Error::http(
+            409,
+            "书生·端砚登录已取消或正在处理其他步骤",
+        ));
+    }
+    Ok(reserved)
+}
+
+fn sso_headers() -> Value {
     json!({
-        "loginUrl": endpoints::LOGIN_URL,
-        "methods": [
-            {
-                "methodIndex": 0,
-                "type": "api",
-                "label": "粘贴控制台 Cookie（自动创建 API Key）",
-                "instructions": "从端砚控制台复制 Cookie（需包含 uaa-token），插件会用官方 Key 接口自动创建并验证 API Key。",
-                "prompts": [
-                    {
-                        "key": "cookie",
-                        "type": "text",
-                        "label": "控制台 Cookie",
-                        "secret": true,
-                        "placeholder": "uaa-token=..."
-                    },
-                    {
-                        "key": "name",
-                        "type": "text",
-                        "label": "API Key 名称（可选）",
-                        "optional": true
-                    }
-                ]
-            },
-            {
-                "methodIndex": 1,
-                "type": "api",
-                "label": "粘贴 API Key（可选附带 Cookie）",
-                "instructions": "已有端砚 API Key 时直接粘贴；附加 Cookie 后可查询额度与签到。",
-                "prompts": [
-                    {
-                        "key": "apiKey",
-                        "type": "text",
-                        "label": "端砚 API Key",
-                        "secret": true,
-                        "placeholder": "sk-..."
-                    },
-                    {
-                        "key": "cookie",
-                        "type": "text",
-                        "label": "控制台 Cookie（可选）",
-                        "secret": true,
-                        "optional": true
-                    }
-                ]
-            },
-            {
-                "methodIndex": 2,
-                "type": "oauth",
-                "label": "使用官方登录页",
-                "instructions": instructions,
-                "localOnly": false,
-                "manualCallback": true,
-                "callbackInput": "url",
-                "browserMode": "external",
-                "embeddedOnly": false,
-                "desktopOnly": false,
-                "validatesCallback": true
-            }
-        ]
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Origin": api::SSO_BASE,
+        "Referer": format!("{}/login?clientId={}", api::SSO_BASE, api::SSO_CLIENT_ID),
     })
 }
 
-/// 启动系统浏览器登录。
-pub fn start(params: &Value) -> Result<Value> {
-    let payload = params.get("payload").cloned().unwrap_or(Value::Null);
-    let index = payload
-        .get("methodIndex")
-        .or_else(|| params.get("methodIndex"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    if index.as_u64() != Some(2) {
-        return Err(Error::http(400, "该登录方式请使用手工粘贴 Cookie 或 API Key"));
-    }
-    if payload
-        .get("inputs")
-        .is_some_and(|inputs| inputs.as_object().is_some_and(|object| !object.is_empty()))
-    {
-        return Err(Error::http(400, "官方登录页不接受手工输入"));
-    }
-
-    let mut started = sdk::cookie_login::start(
-        endpoints::PROVIDER,
-        endpoints::CONSOLE,
-        &[
-            endpoints::SSO.trim_start_matches("https://"),
-            "discovery.intern-ai.org.cn",
-            "discovery-api.intern-ai.org.cn",
-        ],
+fn sso_send_sms(phone: &str, captcha_param: &str) -> Result<()> {
+    let mut headers = sso_headers();
+    headers["captchaVerifyParam"] = json!(captcha_param);
+    headers["sceneId"] = json!(api::CAPTCHA_SCENE);
+    headers["prefix"] = json!(api::CAPTCHA_PREFIX);
+    let response = http::open_timeout(
+        "POST",
+        &format!("{}/gw/uaa-be/api/v1/login/getSmsCode", api::SSO_BASE),
+        headers,
+        Some(&json!({ "phone": phone })),
+        20_000,
     )?;
-    // 宿主只会为官方内置 provider 读窗口 Cookie，第三方插件拿不到 Cookie，
-    // 因此改为：系统浏览器打开 SSO，回跳地址保留 `code`，由用户粘贴地址，
-    // 插件用 code 直接换 `uaa-token`。
-    started["url"] = json!(endpoints::LOGIN_URL);
-    started["external_browser"] = json!(true);
-    started["instructions"] = json!(
-        "登录成功后浏览器会停在一段 JSON 文本页，地址栏里带着 ?code=；把整条地址粘贴到面板的授权链接框后提交，插件会换取登录态并自动创建 API Key。"
-    );
-    started["login_ui"] = json!({
-        "browserMode": "external",
-        "manualCallback": true,
-        "callbackInput": "url",
-        "captureCallback": false
+    let status = response.status;
+    let bytes = response.bytes(512 * 1024)?;
+    let payload = api::json_of(&bytes);
+    let ok = (200..300).contains(&status)
+        && (payload["msgCode"].as_str() == Some("10000")
+            || payload["success"].as_bool() == Some(true));
+    if !ok {
+        let message = api::message_of(&payload);
+        let message = if message.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            message
+        };
+        return Err(Error::http(400, format!("发送短信验证码失败：{message}")));
+    }
+    Ok(())
+}
+
+fn extract_uaa_cookie(response: &http::Response) -> String {
+    for value in response.header_values("set-cookie") {
+        for part in value.split(';') {
+            let part = part.trim();
+            if let Some(rest) = part.strip_prefix("uaa-token=") {
+                let token = rest.trim();
+                if account::valid_uaa(token) {
+                    return token.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn token_from_payload(payload: &Value) -> String {
+    for container in [payload, &payload["data"]] {
+        for key in ["uaaToken", "uaa_token", "token"] {
+            if let Some(text) = container.get(key).and_then(Value::as_str) {
+                let token = text.trim();
+                if account::valid_uaa(token) {
+                    return token.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn sso_login_by_phone(phone: &str, code: &str) -> Result<String> {
+    let response = http::open_timeout(
+        "POST",
+        &format!("{}/gw/uaa-be/api/v1/login/byPhone", api::SSO_BASE),
+        sso_headers(),
+        Some(&json!({
+            "phone": phone,
+            "code": code,
+            "autoLogin": true,
+            "clientId": api::SSO_CLIENT_ID,
+            "source": "",
+        })),
+        20_000,
+    )?;
+    let status = response.status;
+    let from_cookie = extract_uaa_cookie(&response);
+    let bytes = response.bytes(512 * 1024)?;
+    let payload = api::json_of(&bytes);
+    let ok = (200..300).contains(&status)
+        && (payload["msgCode"].as_str() == Some("10000")
+            || payload["success"].as_bool() == Some(true));
+    if !ok {
+        let message = api::message_of(&payload);
+        let message = if message.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            message
+        };
+        return Err(Error::http(400, format!("验证码登录失败：{message}")));
+    }
+    let token = if !from_cookie.is_empty() {
+        from_cookie
+    } else {
+        token_from_payload(&payload)
+    };
+    if token.is_empty() {
+        return Err(Error::http(
+            502,
+            "端砚登录成功但未返回 uaa-token，请改用「粘贴凭据」导入",
+        ));
+    }
+    Ok(token)
+}
+
+fn finalize_login(uaa: &str) -> Result<Value> {
+    let who = api::validate_uaa(uaa)?;
+    let parsed = account::Parsed {
+        uaa: uaa.to_string(),
+        ..Default::default()
+    };
+    account::build_account_from(&parsed, &who, "")
+}
+
+pub fn sms_send(params: &Value) -> Result<Value> {
+    let _flow = flow(params)?;
+    let request: sms::Request = serde_json::from_value(params["payload"].clone())
+        .map_err(|_| Error::http(400, "书生·端砚短信登录输入格式异常"))?;
+    if request.method_index != SMS_METHOD_INDEX || request.country_code != "86" {
+        return Err(Error::http(
+            400,
+            "书生·端砚短信登录方式或区号不正确",
+        ));
+    }
+    let phone = request.phone.trim();
+    if !valid_phone(phone) {
+        return Err(Error::http(400, "请输入 11 位中国大陆手机号"));
+    }
+    if !request.code.trim().is_empty() {
+        return Err(Error::http(
+            400,
+            "发送短信时不能同时提交验证码",
+        ));
+    }
+    // 未注册的手机号在 SSO 端根本收不到登录验证码，先查一次给出明确指引。
+    match api::sso_phone_registered(phone) {
+        Ok(false) => {
+            let message = match settings::invite_link() {
+                Some(link) => format!(
+                    "手机号 {phone} 尚未注册书生·端砚账号。请先打开邀请注册链接 {link} 用该手机号完成注册（注册后直接返回这里用短信验证码登录）"
+                ),
+                None => format!(
+                    "手机号 {phone} 尚未注册书生·端砚账号。请先到 https://discovery.intern-ai.org.cn 用该手机号完成注册（注册后直接返回这里用短信验证码登录）"
+                ),
+            };
+            return Err(Error::http(400, message).with_code("intern_inkstone_not_registered"));
+        }
+        Ok(true) => {}
+        // 查询失败不阻断登录：交给后续真实发码结果判断。
+        Err(_) => {}
+    }
+    let previous = load()?;
+    let now = sdk::now();
+    let previous_live = previous.value.is_object()
+        && !matches!(
+            previous.value["phase"].as_str(),
+            Some("cancelled" | "done")
+        )
+        && previous.value["deadline"]
+            .as_i64()
+            .is_some_and(|at| at > now);
+    let mut same_phone = false;
+    if previous_live && previous.value["phone"].as_str() == Some(phone) {
+        if matches!(
+            previous.value["phase"].as_str(),
+            Some("sending" | "verifying")
+        ) {
+            return Err(Error::http(
+                409,
+                "书生·端砚当前登录步骤正在处理",
+            ));
+        }
+        if previous.value["retryAt"]
+            .as_i64()
+            .is_some_and(|at| at > now)
+        {
+            return Err(
+                Error::http(429, "请等待短信重发倒计时结束").with_code("sms_resend_wait")
+            );
+        }
+        same_phone = true;
+    }
+    let ready = same_phone
+        && previous.value["phase"].as_str() == Some("captcha")
+        && previous.value["captchaUntil"]
+            .as_i64()
+            .is_some_and(|at| at > now);
+    if !ready {
+        let ticket = nonce()?;
+        let deadline = now.saturating_add(TTL_MS);
+        let value = json!({
+            "phase": "captcha",
+            "phone": phone,
+            "ticket": ticket,
+            "deadline": deadline,
+            "captchaUntil": now.saturating_add(CAPTCHA_TTL_MS),
+        });
+        write(&previous, value)?;
+        return Ok(json!({
+            "status": "captcha",
+            "ticket": { "id": ticket },
+            "challenge": {
+                "type": "aliyun",
+                "protocol": "v2",
+                "prefix": api::CAPTCHA_PREFIX,
+                "sceneId": api::CAPTCHA_SCENE,
+                "region": api::CAPTCHA_REGION,
+            },
+        }));
+    }
+    if !ticket_matches(&previous.value["ticket"], &request.ticket) {
+        return Err(Error::http(
+            400,
+            "书生·端砚短信挑战不属于当前登录流程",
+        ));
+    }
+    let captcha = &request.captcha;
+    let param = captcha["param"].as_str().unwrap_or("");
+    if captcha["engine"].as_str() != Some("aliyun")
+        || param.is_empty()
+        || param.len() > 32 * 1024
+        || param.chars().any(char::is_control)
+    {
+        return Err(Error::http(400, "请完成当前步骤的阿里云人机验证"));
+    }
+    let mut sending = previous.value.clone();
+    sending["retryAt"] = json!(now.saturating_add(RESEND_SECONDS as i64 * 1000));
+    let reserved = reserve(&previous, sending, "sending")?;
+    if let Err(error) = sso_send_sms(phone, param) {
+        // 一次性人机验证不重用；失败后回到未开始状态，用户可重新获取验证码。
+        let _ = save(&reserved, json!({ "phase": "cancelled" }));
+        return Err(error);
+    }
+    let ticket = nonce()?;
+    let value = json!({
+        "phase": "sent",
+        "phone": phone,
+        "ticket": ticket,
+        "deadline": reserved.value["deadline"],
+        "retryAt": now.saturating_add(RESEND_SECONDS as i64 * 1000),
+        "expiresAt": sdk::now().saturating_add(CODE_TTL_SECONDS as i64 * 1000),
+        "attempts": 0,
     });
-    Ok(started)
+    save(&reserved, value)?;
+    Ok(json!({
+        "status": "sent",
+        "ticket": { "id": ticket },
+        "retryAfterSeconds": RESEND_SECONDS,
+        "expiresAfterSeconds": CODE_TTL_SECONDS,
+    }))
+}
+
+pub fn sms_verify(params: &Value) -> Result<Value> {
+    let _flow = flow(params)?;
+    let request: sms::Request = serde_json::from_value(params["payload"].clone())
+        .map_err(|_| Error::http(400, "书生·端砚短信登录输入格式异常"))?;
+    if request.method_index != SMS_METHOD_INDEX || request.country_code != "86" {
+        return Err(Error::http(
+            400,
+            "书生·端砚短信登录方式或区号不正确",
+        ));
+    }
+    let phone = request.phone.trim();
+    if !valid_phone(phone) {
+        return Err(Error::http(400, "请输入 11 位中国大陆手机号"));
+    }
+    let code = request.code.trim();
+    if code.len() != 6
+        || !code.bytes().all(|byte| byte.is_ascii_digit())
+        || !request.captcha.is_null()
+    {
+        return Err(Error::http(400, "请输入本次收到的 6 位数字验证码"));
+    }
+    let previous = load()?;
+    live(&previous)?;
+    if previous.value["phase"].as_str() != Some("sent")
+        || previous.value["phone"].as_str() != Some(phone)
+        || !ticket_matches(&previous.value["ticket"], &request.ticket)
+        || previous.value["expiresAt"]
+            .as_i64()
+            .is_none_or(|at| at <= sdk::now())
+    {
+        return Err(Error::http(
+            400,
+            "短信未发送、已过期或与本次流程不符",
+        ));
+    }
+    let attempts = previous.value["attempts"].as_u64().unwrap_or(0);
+    if attempts >= MAX_ATTEMPTS {
+        return Err(Error::http(429, "验证码尝试次数过多，请重新获取"));
+    }
+    let mut running = previous.value.clone();
+    running["attempts"] = json!(attempts + 1);
+    let reserved = reserve(&previous, running, "verifying")?;
+    let token = match sso_login_by_phone(phone, code) {
+        Ok(token) => token,
+        Err(error) => {
+            let mut retry = previous.value.clone();
+            retry["attempts"] = json!(attempts + 1);
+            let _ = save(&reserved, retry);
+            return Err(error);
+        }
+    };
+    match finalize_login(&token) {
+        Ok(account) => {
+            let _ = save(&reserved, json!({ "phase": "done" }));
+            Ok(account)
+        }
+        Err(error) => {
+            let _ = save(&reserved, json!({ "phase": "cancelled" }));
+            Err(error)
+        }
+    }
 }
 
 /// 判断输入像不像 Cookie 头（而不是一次性授权码）。
@@ -143,7 +575,7 @@ fn code_from(text: &str) -> Option<String> {
 
 /// 用 SSO 授权码换取 `uaa-token`。
 fn exchange(code: &str) -> Result<String> {
-    let response = sdk::http::open_timeout(
+    let response = http::open_timeout(
         "POST",
         endpoints::AUTH_EXCHANGE,
         json!({
@@ -157,13 +589,13 @@ fn exchange(code: &str) -> Result<String> {
         20_000,
     )?;
     let status = response.status;
-    let value = crate::client::response_json(response);
+    let value = client::response_json(response);
     if !(200..300).contains(&status) {
         return Err(Error::http(
             400,
             format!(
                 "登录码换取失败（HTTP {status}）：{}",
-                crate::util::text(&value, &["message", "msg"])
+                util::text(&value, &["message", "msg"])
             ),
         ));
     }
@@ -176,7 +608,7 @@ fn exchange(code: &str) -> Result<String> {
             400,
             format!(
                 "登录码换取失败：{}",
-                crate::util::text(&value, &["message", "msg"])
+                util::text(&value, &["message", "msg"])
             ),
         ));
     }
@@ -195,6 +627,53 @@ fn exchange(code: &str) -> Result<String> {
         return Err(Error::http(400, "登录码换取失败：响应里没有 token，请重新登录"));
     }
     Ok(token.to_string())
+}
+
+/// 启动官方登录页：宿主可选择内嵌窗口或系统浏览器。
+pub fn start(params: &Value) -> Result<Value> {
+    let payload = params.get("payload").cloned().unwrap_or(Value::Null);
+    let index = payload
+        .get("methodIndex")
+        .or_else(|| params.get("methodIndex"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    if index.as_u64() != Some(OAUTH_METHOD_INDEX) {
+        return Err(Error::http(
+            400,
+            "该登录方式请使用手工粘贴 uaa-token、API Key 或控制台 Cookie",
+        ));
+    }
+    if payload
+        .get("inputs")
+        .is_some_and(|inputs| inputs.as_object().is_some_and(|object| !object.is_empty()))
+    {
+        return Err(Error::http(400, "官方登录页不接受手工输入"));
+    }
+
+    let mut started = sdk::cookie_login::start(
+        endpoints::PROVIDER,
+        endpoints::CONSOLE,
+        &[
+            endpoints::SSO.trim_start_matches("https://"),
+            "discovery.intern-ai.org.cn",
+            "discovery-api.intern-ai.org.cn",
+        ],
+    )?;
+    // 同时支持宿主内嵌窗口与系统浏览器：内嵌窗口自动捕获停在 JSON 页的回调地址，
+    // 系统浏览器则由用户把带 ?code= 的完整地址粘贴回授权链接框；两者都用 code 换 `uaa-token`。
+    started["url"] = json!(endpoints::LOGIN_URL);
+    started["external_browser"] = json!(false);
+    started["instructions"] = json!(
+        "在打开的登录页完成登录：使用内置窗口时会自动捕获回调；使用系统浏览器时页面会停在一段 JSON 文本页，把地址栏里带 ?code= 的完整地址粘贴到授权链接框后提交。插件会换取登录态；首次使用 API Key 通道或 intern-decision-4b 时会按需创建并保存 API Key。"
+    );
+    started["login_ui"] = json!({
+        "browserMode": "choice",
+        "manualCallback": true,
+        "callbackInput": "url",
+        "captureCallback": true,
+        "cookieCapture": null
+    });
+    Ok(started)
 }
 
 /// 接收登录回调：完整地址 → 换取 token；或直接粘贴的 Cookie。
@@ -218,17 +697,17 @@ pub fn callback(params: &Value) -> Result<Value> {
         .trim()
         .to_string();
 
-    let cookie = if looks_like_cookie(&code) && code_from(&url).is_none() {
-        // 用户直接粘贴了 Cookie 头。
-        code
-    } else {
-        let authorized = code_from(&url)
-            .or_else(|| code_from(&code))
-            .unwrap_or_else(|| code.clone());
-        if authorized.is_empty() {
-            return Err(Error::http(400, "登录回调缺少 code 或 Cookie"));
-        }
+    let source = if code.is_empty() { url.clone() } else { code.clone() };
+    let cookie = if let Some(authorized) = code_from(&url).or_else(|| code_from(&code)) {
         format!("uaa-token={}", exchange(&authorized)?)
+    } else if looks_like_cookie(&source) {
+        source
+    } else if account::valid_uaa(&source) {
+        format!("uaa-token={source}")
+    } else if !source.is_empty() {
+        format!("uaa-token={}", exchange(&source)?)
+    } else {
+        return Err(Error::http(400, "登录回调缺少 code 或 Cookie"));
     };
 
     sdk::cookie_login::callback(
@@ -256,7 +735,30 @@ pub fn poll(params: &Value) -> Result<Value> {
     }
 }
 
-/// 取消内嵌窗口登录。
+/// 取消登录：`cookie_login_` 前缀走 OAuth 会话取消，否则取消短信登录状态。
 pub fn cancel(params: &Value) -> Result<Value> {
-    sdk::cookie_login::cancel(params)
+    if params
+        .get("flow")
+        .and_then(Value::as_str)
+        .is_some_and(|flow| flow.starts_with("cookie_login_"))
+    {
+        return sdk::cookie_login::cancel(params);
+    }
+    for _ in 0..3 {
+        let previous = load()?;
+        if sdk::state::compare_exchange(
+            Scope::Login,
+            STATE_KEY,
+            STATE_SCHEMA,
+            previous.revision,
+            json!({ "phase": "cancelled" }),
+            TTL_MS,
+        )? {
+            return Ok(Value::Null);
+        }
+    }
+    Err(Error::http(
+        409,
+        "书生·端砚登录状态仍在变化，请稍后取消",
+    ))
 }

@@ -8,18 +8,16 @@
 
 | 项 | 状态 |
 | --- | --- |
-| rustup / cargo | `~/.cargo/bin`（rustc 1.100.1） |
-| host 工具链 | `stable-x86_64-pc-windows-gnu`（**必须**用这个，本机没有 VS C++ build tools） |
-| wasm target | `wasm32-unknown-unknown`（GNU 工具链下安装） |
+| rustup / cargo | `E:/bald/tools/rust/cargo/bin`（rustc 1.99.1） |
+| host 工具链 | `stable-x86_64-pc-windows-msvc` |
+| wasm target | `wasm32-unknown-unknown`（已安装） |
 | SDK | `vendor/agent2api-wasm-sdk`（已 vendored，含 `licenses/`） |
 
 > 新机器重装时：
 > ```bash
 > # 默认源在国内常卡住，用镜像
 > RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup \
->   rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
-> RUSTUP_DIST_SERVER=https://rsproxy.cn \
->   rustup target add wasm32-unknown-unknown --toolchain stable-x86_64-pc-windows-gnu
+>   rustup target add wasm32-unknown-unknown
 > ```
 
 ---
@@ -27,15 +25,14 @@
 ## 2. 编译
 
 ```bash
-cd "D:/Desktop/测试用/agent2api-wasm-intern-inkstone"
-export PATH="$HOME/.cargo/bin:$PATH"
+cd "E:/project/agent2api-plugin/inkstone"
 CARGO_TARGET_DIR=D:/a2a_build/intern-inkstone-target \
-  cargo +stable-x86_64-pc-windows-gnu build --release --target wasm32-unknown-unknown
+  cargo build --release --target wasm32-unknown-unknown
 ```
 
 产物：`D:/a2a_build/intern-inkstone-target/wasm32-unknown-unknown/release/agent2api_wasm_intern_inkstone.wasm`
 
-**为什么要 `CARGO_TARGET_DIR`**：工程路径 `D:\Desktop\测试用\…` 含非 ASCII，GNU ld 处理 build script 的输出路径时会乱码，报 `link.exe failed` 或 `ld: cannot open output file …\xb2\xe2…`。
+**为什么要 `CARGO_TARGET_DIR`**：当工程路径含非 ASCII 字符（或 GNU 工具链下 `ld` 处理 build script 输出路径）时，可能报 `link.exe failed` 或 `ld: cannot open output file …\xb2\xe2…`；把构建目录放到纯 ASCII 路径可规避。
 
 改版本号时要同步改三处：`Cargo.toml` 的 `version`、`pack.json` 的 `version`、文档里的版本号。
 
@@ -44,11 +41,11 @@ CARGO_TARGET_DIR=D:/a2a_build/intern-inkstone-target \
 ## 3. 打包
 
 ```bash
-cd "D:/Desktop/测试用/agent2api-wasm-intern-inkstone"
+cd "E:/project/agent2api-plugin/inkstone"
 cp "D:/a2a_build/intern-inkstone-target/wasm32-unknown-unknown/release/agent2api_wasm_intern_inkstone.wasm" dist/intern_inkstone.wasm
 mkdir -p dist/pkg/assets dist/pkg/licenses
 cp pack.json wasm.json dist/intern_inkstone.wasm dist/pkg/
-cp assets/logo.svg dist/pkg/assets/
+cp assets/logo.png dist/pkg/assets/
 cp licenses/agent2api-wasm-sdk-AGPL-3.0.txt dist/pkg/licenses/
 ```
 
@@ -59,9 +56,9 @@ cp licenses/agent2api-wasm-sdk-AGPL-3.0.txt dist/pkg/licenses/
 ```bash
 python - <<'PY'
 import zipfile, hashlib, os
-root = r"D:/Desktop/测试用/agent2api-wasm-intern-inkstone"
+root = r"E:/project/agent2api-plugin/inkstone"
 pkg = os.path.join(root, "dist", "pkg")
-zp = os.path.join(root, "dist", "agent2api-wasm-intern-inkstone-0.4.2-wasm32-unknown-unknown.zip")
+zp = os.path.join(root, "dist", "agent2api-wasm-intern-inkstone-0.0.1-wasm32-unknown-unknown.zip")
 with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
     for d, _, fs in os.walk(pkg):
         for f in sorted(fs):
@@ -78,7 +75,7 @@ PY
 自检：
 
 ```bash
-python -c "d=open(r'D:/Desktop/测试用/agent2api-wasm-intern-inkstone/dist/intern_inkstone.wasm','rb').read(); print(len(d), 'wasi' , d.count(b'wasi'), 'a2a_call', d.count(b'a2a_call'))"
+python -c "d=open(r'E:/project/agent2api-plugin/inkstone/dist/intern_inkstone.wasm','rb').read(); print(len(d), 'wasi' , d.count(b'wasi'), 'a2a_call', d.count(b'a2a_call'))"
 ```
 
 期望 `wasi 0`、`a2a_call 1`（零 WASI 是硬要求）。
@@ -122,12 +119,12 @@ Agent2API → **插件 → 更多操作 → 从文件安装** → 选 zip。账�
 # 预览
 curl -X POST "http://192.168.1.158:3065/api/plugins/install?preview=true" \
   -H "x-panel-token: <token>" -H "Content-Type: application/zip" \
-  --data-binary @dist/agent2api-wasm-intern-inkstone-0.4.2-wasm32-unknown-unknown.zip
+  --data-binary @dist/agent2api-wasm-intern-inkstone-0.0.1-wasm32-unknown-unknown.zip
 
 # 正式安装
 curl -X POST "http://192.168.1.158:3065/api/plugins/install" \
   -H "x-panel-token: <token>" -H "Content-Type: application/zip" \
-  --data-binary @dist/agent2api-wasm-intern-inkstone-0.4.2-wasm32-unknown-unknown.zip
+  --data-binary @dist/agent2api-wasm-intern-inkstone-0.0.1-wasm32-unknown-unknown.zip
 ```
 
 ### 5.3 验证清单
@@ -135,7 +132,7 @@ curl -X POST "http://192.168.1.158:3065/api/plugins/install" \
 | 项 | 做法 | 期望 |
 | --- | --- | --- |
 | 插件就绪 | `GET /api/plugins`，看 `packs[].host` | `ready:true, running:true, crashes:0, lastError:null` |
-| 模型目录 | `POST /api/models/refresh {"providers":["intern-inkstone-api"]}` | `failed:0`，6 个客户端模型 |
+| 模型目录 | `POST /api/models/refresh {"providers":["intern-inkstone-api"]}` | `failed:0`，客户端通道 7 个模型（含 `intern-decision-4b`）/ API Key 通道 10 个模型（9 + `intern-decision-4b`） |
 | 额度 | `GET /api/accounts/usage?id=<accountId>` | `queryStatus:"success"`，三个窗口有数 |
 | 对话 | `POST /v1/chat/completions`（带网关 key） | 200，`content` 正常 |
 | 工具 | 带 `tools` 请求 | `finish_reason:"tool_calls"`，`tool_calls[].function.arguments` 有值 |

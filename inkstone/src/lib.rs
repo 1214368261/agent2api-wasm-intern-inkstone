@@ -1,22 +1,20 @@
-//! 书生·端砚（Intern InkStone）Token Plan 的 Agent2API Provider 插件。
+//! 书生·端砚（Intern InkStone）统一 WASM 提供商插件。
 //!
-//! 核心职责：
-//! - 用端砚 Token Plan 的 API Key 转发 OpenAI 兼容的 `/v1/chat/completions` 流式请求。
-//! - 用控制台 Cookie（`uaa-token`）读取墨点额度、执行每月免费墨点领取。
-//! - 支持桌面内嵌窗口登录：捕获官方登录 Cookie 后自动创建并验证 API Key。
-//! - 在转发前做图片数量/大小/格式预检，并移除平台不支持的思考强度字段。
-//! - 把 `intern-decision-4b` 作为普通模型暴露，转发到端砚 SystemOne 决策接口。
+//! 同一个 Provider 通过设置项 `channel` 在两套通道间切换：
+//! - `client`（默认）：网页登录态（uaa-token + ssoUid）直连客户端协议
+//!   `/api/orbit/v1/local-agent/*`，单价更低，支持 messages/tools/thinking/图片；
+//! - `api_key`：Token Plan API Key 转发 OpenAI 兼容 `/v1/chat/completions`，
+//!   支持图片预检、每月免费墨点签到与 `intern-decision-4b`（SystemOne）。
 //!
-//! 安全约束：仅访问 `wasm.json` 声明的两个 HTTPS origin；不读写本地文件，
-//! 不发起重定向，所有凭据仅保存在账号 secret 中并在错误信息里脱敏。
-
-use agent2api_wasm_sdk::{self as sdk, error_rules, json, Error, Result, Value};
+//! 登录方式：手机号验证码、粘贴 uaa-token / API Key / Cookie / 账号 JSON、
+//! 官方登录页 OAuth。以 uaa-token 登录时会自动通过官方接口创建并保存一把 API Key。
 
 mod account;
+mod api;
+mod api_chat;
 mod chat;
 mod checkin;
 mod client;
-mod credentials;
 mod decision;
 mod endpoints;
 mod errors;
@@ -24,58 +22,63 @@ mod keys;
 mod login;
 mod models;
 mod preflight;
+mod settings;
 mod stream;
 mod usage;
 mod util;
 
-use endpoints::PROVIDER;
+use agent2api_wasm_sdk::{self as sdk, error_rules, json, Error, Result, Value};
+
+pub const PROVIDER_ID: &str = endpoints::PROVIDER;
+
+sdk::export_provider!(handle);
 
 /// 构造 Provider 元数据（`init` 与 `provider.info` 共用）。
 ///
 /// 能力取舍：
-/// - `refresh=false`：端砚控制台 cookie 没有 OAuth refresh 端点，API Key 长期有效。
-/// - `web_login=true`：桌面端可用内嵌窗口捕获官方登录 cookie。
-/// - `checkin.daily=false`：免费墨点是每月幂等领取，不是每日签到。
+/// - `refresh=false`：端砚没有续期接口，uaa-token 约 14 天有效，API Key 长期有效；
+/// - `web_login=true`：支持官方登录页与手工粘贴凭据；
+/// - `checkin=true`：每月免费墨点幂等领取；
+/// - `settings_schema`：声明通道切换设置项。
 fn metadata() -> Value {
     let meta = json!({
-        "id": PROVIDER,
+        "id": endpoints::PROVIDER,
         "label": endpoints::LABEL,
-        "order": 100,
+        "order": 110,
         "capabilities": {
             "chat": true,
-            "stateful": false,
+            "stateful": true,
             "refresh": false,
             "model_refresh": true,
             "usage": true,
             "checkin": true,
             "claims": false,
             "web_login": true,
-            "refresh_uses_account": false,
-            "supports_default_model": false,
-            "env_credentials": false,
+            "sse_model_rewrite": false,
+            "sse_strip_newline_chunks": false,
             "anonymous_default_session": false,
             "system_proxy_when_unset": false,
-            "sse_model_rewrite": false,
-            "sse_strip_newline_chunks": false
+            "refresh_uses_account": true,
+            "supports_default_model": false,
+            "env_credentials": false
         },
-        "login_methods": [{
-            "kind": "token",
-            "label": "端砚 API Key",
-            "placeholder": "sk-...",
-            "extra_fields": [{
-                "key": "cookie",
-                "label": "控制台 Cookie（可选，用于额度与签到）",
-                "secret": true,
-                "optional": true
-            }]
-        }],
+        "settings_group": settings::group(),
+        "settings_schema": settings::schema(),
+        "login_methods": [
+            { "kind": "sms", "hint": "手机号验证码登录" },
+            {
+                "kind": "token",
+                "label": "粘贴 uaa-token / API Key / Cookie / 账号 JSON",
+                "placeholder": "eyJ... / sk-... / uaa-token=... / 导出账号 JSON",
+                "extra_fields": []
+            }
+        ],
         "account_features": {
             "usage": true,
             "credit_detail": true,
             "credit_expiry": true,
             "claim": true,
             "identifier": ["uid"],
-            "expiry": [],
             "long_lived": true
         },
         "checkin": {
@@ -111,81 +114,99 @@ fn admin(params: &Value) -> Result<Value> {
         "auth.methods" => {
             let locale = payload
                 .get("locale")
+                .or_else(|| params.get("locale"))
                 .and_then(Value::as_str)
                 .unwrap_or("zh-CN");
             Ok(login::methods(locale))
         }
-        "quota.sources" => {
-            let report = payload
-                .get("report")
-                .or_else(|| payload.get("quota"))
-                .cloned()
-                .unwrap_or_else(|| payload.clone());
-            Ok(usage::sources(&report))
-        }
+        "quota.sources" => Ok(usage::sources_action(&params)),
         "checkin.info" => checkin::status(),
+        "login.sms.send" => login::sms_send(&params),
+        "login.sms.verify" => login::sms_verify(&params),
         _ => Err(Error::unsupported()),
     }
 }
 
-/// ABI 入口：把宿主的每个方法映射到具体模块。
-fn handle(method: &str, params: Value) -> Result<Value> {
+/// 根据当前通道选择要返回给宿主的凭据（API Key 通道优先返回 API Key）。
+fn token_ensure() -> Result<Value> {
+    if settings::is_api_key() {
+        let record = account::current()?;
+        let key = account::api_key(&record["secret"]);
+        if key.is_empty() {
+            return Err(Error::http(
+                401,
+                "API Key 通道需要 API Key：请重新登录以获取 uaa-token 后按需创建，或粘贴已有 API Key",
+            ));
+        }
+        return Ok(json!(key));
+    }
+    Ok(json!(account::ensure()?))
+}
+
+fn handle(method: &str, mut params: Value) -> Result<Value> {
     match method {
         "init" => Ok(json!([metadata()])),
-        "provider.info" => Ok(metadata()),
         "ping" => Ok(json!(true)),
+        "provider.info" => Ok(metadata()),
         "shutdown" => Ok(Value::Null),
+        "admin.action" => admin(&params),
         "account.normalize" => account::normalize(&params),
-        "account.view" => account::view(&params["secret"]),
-        "account.identity" => {
-            let secret = params.get("secret").cloned().unwrap_or(Value::Null);
-            Ok(json!(account::identity(&secret)?))
-        }
-        // 端砚没有可交换的刷新令牌；API Key 长期有效，ensure/refresh 直接返回它，
-        // expiring 固定 false（永不临期）。宿主对返回值有强类型要求：
-        // ensure/refresh 必须是字符串，expiring 必须是布尔。
-        "token.ensure" | "token.refresh" => Ok(json!(account::current()?.api_key()?)),
-        "token.expiring" => Ok(json!(false)),
-        "models.list" => models::list(),
-        "models.refresh" => models::refresh(),
+        "account.view" => Ok(account::view(&params["secret"])),
+        "account.identity" => Ok(json!(account::identity_of(&params["secret"])?)),
+        "token.ensure" | "token.refresh" => token_ensure(),
+        // 端砚没有续期接口：客户端通道回答 uaa-token 是否临近过期，API Key 通道长期有效。
+        "token.expiring" => Ok(json!(
+            !settings::is_api_key() && account::expiring_soon(&params)
+        )),
+        "models.list" => models::list(&params),
+        "models.refresh" => models::refresh(&params),
         "usage.query" => usage::query(),
         "checkin.claim" | "claim" => checkin::claim(),
         "claim.status" => checkin::status(),
         "conversation" => {
-            chat::forward(params)?;
+            if settings::is_api_key() {
+                api_chat::forward(params)?;
+            } else {
+                chat::forward(&mut params)?;
+            }
             Ok(Value::Null)
         }
-        "classify" => {
-            let status = params.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
-            Ok(json!(errors::classify(status, &params["body"])))
-        }
-        "is_error_response" => {
-            let status = params.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
-            Ok(json!(status >= 400 || errors::failed(&params["body"])))
-        }
+        "login.start" => login::start(&params),
+        "login.callback" => login::callback(&params),
+        "login.poll" => login::poll(&params),
+        "login.cancel" => login::cancel(&params),
+        "classify" => Ok(errors::classify(
+            params["status"]
+                .as_u64()
+                .and_then(|value| u16::try_from(value).ok())
+                .unwrap_or(502),
+            &params["body"],
+        )),
+        "is_error_response" => Ok(json!(
+            params["status"].as_u64().unwrap_or(502) >= 400 || errors::failed(&params["body"])
+        )),
         "error.policy" => {
-            let status = params.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
-            Ok(json!({ "stop": matches!(status, 401 | 402 | 403) }))
+            let status = params["status"].as_u64().unwrap_or(0);
+            Ok(json!({
+                "stop": settings::is_api_key() && matches!(status, 401 | 402 | 403)
+            }))
         }
         "retry.decision" => {
-            let status = params.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
-            if matches!(status, 429 | 500 | 502 | 503 | 504) {
-                Ok(json!({ "action": "default" }))
-            } else {
+            let status = params["status"].as_u64().unwrap_or(0);
+            if settings::is_api_key() && !matches!(status, 429 | 500 | 502 | 503 | 504) {
                 Ok(json!({ "action": "stop", "reason": "端砚请求失败，不自动重试" }))
+            } else {
+                Ok(json!({ "action": "default" }))
             }
         }
         "retry_advice" => Ok(Value::Null),
         "cooldown_models" => Ok(json!({ "models": [] })),
         "refusal_markers" => Ok(json!({ "finishes": ["content_filter"], "markers": [] })),
-        "reasoning_patch" => Ok(json!({ "action": "skip" })),
-        "admin.action" => admin(&params),
-        "login.start" => login::start(&params),
-        "login.callback" => login::callback(&params),
-        "login.poll" => login::poll(&params),
-        "login.cancel" => login::cancel(&params),
+        "reasoning_patch" => Ok(json!({
+            "action": "skip",
+            "reason": "客户端通道按 reasoning_effort / thinking 映射 thinking 对象；API Key 通道移除不支持的思考字段，均不改写宿主补丁"
+        })),
+        "images.capabilities" => Ok(json!({ "generation": false, "editing": false })),
         _ => Err(Error::unsupported()),
     }
 }
-
-sdk::export_provider!(handle);

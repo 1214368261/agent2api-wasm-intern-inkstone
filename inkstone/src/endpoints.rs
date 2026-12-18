@@ -4,7 +4,7 @@
 //! `API` 是 Token Plan 的 OpenAI 兼容网关（已带 `/v1`）。
 //! 两个 origin 都必须在 `wasm.json.origins` 中显式声明。
 
-pub const PROVIDER: &str = "intern-inkstone";
+pub const PROVIDER: &str = "intern-inkstone-api";
 pub const LABEL: &str = "书生·端砚";
 
 pub const CONSOLE: &str = "https://discovery.intern-ai.org.cn";
@@ -31,9 +31,6 @@ pub const LOGIN_URL: &str = "https://sso.openxlab.org.cn/authentication?redirect
 pub const AUTH_EXCHANGE: &str = "https://discovery.intern-ai.org.cn/api/user-center/v1/users/auth";
 
 pub const PUBLIC_MODELS: &str = "/api/tokenplan/v1/public/models";
-pub const BALANCE: &str = "/api/tokenplan/v1/credits/balance";
-pub const PACKAGES: &str = "/api/tokenplan/v1/credits/packages";
-pub const VALIDATE: &str = "/api/tokenplan/v1/users/validate";
 pub const FREE_GRANT: &str = "/api/tokenplan/v1/users/free-grant";
 pub const KEYS: &str = "/api/tokenplan/v1/keys";
 

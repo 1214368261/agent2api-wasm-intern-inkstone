@@ -86,7 +86,7 @@ POST /gw/uaa-be/api/v1/register/check
 
 内容加密方式（前端 `R()` 函数）：`encrypt(原串 + Math.floor(Date.now()/1000))`，原串形如 `phone||password`（登录/注册）或 `password||confirm`。
 
-插件 0.4.3 的处理：**登录前先查 `register/check`**，未注册直接返回中文注册指引；不代替网页注册。
+插件处理：**登录前先查 `register/check`**，未注册直接返回中文注册指引（若插件设置 `invite` 配置了邀请码 / 邀请链接，指引中使用该链接）；不代替网页注册。
 
 ### 2.3 人机验证（阿里云 SmartCaptcha V2）
 

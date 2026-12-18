@@ -17,7 +17,7 @@ pub fn status() -> Result<Value> {
     let month = month(util::now()?)?;
     let saved = state::get(state::Scope::Account, KEY, SCHEMA)?;
     let saved_state = if saved.compatible {
-        let identity = account::identity(&current.secret)?;
+        let identity = account::identity(&current["secret"])?;
         if saved.value["month"] == json!(month) && saved.value["identity"] == json!(identity) {
             util::text(&saved.value, &["state"])
         } else {
@@ -39,9 +39,12 @@ pub fn claim() -> Result<Value> {
     let current = account::current()?;
     let now = util::now()?;
     let month = month(now)?;
-    let identity = account::identity(&current.secret)?;
-    let uaa = current.uaa()?;
-    let mut protected = current.protected();
+    let identity = account::identity(&current["secret"])?;
+    let uaa = account::uaa_token(&current["secret"]);
+    if uaa.is_empty() {
+        return Err(Error::http(401, "签到需要 uaa-token，请重新登录或使用包含 uaa-token 的凭据"));
+    }
+    let mut protected = account::protected(&current["secret"]);
     if uaa.len() >= 8 {
         protected.push(uaa.clone());
     }
@@ -61,7 +64,7 @@ pub fn claim() -> Result<Value> {
         return Ok(report("done", "本月免费墨点已领取（本地记录），未重复提交", None));
     }
 
-    current.unchanged()?;
+    account::unchanged(&current)?;
     match client::bearer_json(
         "POST",
         endpoints::FREE_GRANT,
@@ -110,13 +113,13 @@ fn report(outcome: &str, message: &str, credit: Option<f64>) -> Value {
 }
 
 fn save(
-    current: &account::Account,
+    current: &Value,
     saved: &state::Snapshot,
     month: &str,
     identity: &str,
     now: i64,
 ) -> Result<()> {
-    current.unchanged()?;
+    account::unchanged(&current)?;
     let value = json!({
         "month": month,
         "identity": identity,

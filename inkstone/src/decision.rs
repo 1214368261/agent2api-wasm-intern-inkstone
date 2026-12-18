@@ -27,8 +27,15 @@ use agent2api_wasm_sdk::{self as sdk, http, json, Error, Result, Value};
 
 use crate::{account, client, endpoints, errors, util};
 
-pub fn forward(current: &account::Account, body: Value) -> Result<()> {
-    let api_key = current.api_key()?;
+pub fn forward(current: &Value, body: Value) -> Result<()> {
+    let mut record = current.clone();
+    let mut api_key = account::api_key(&record["secret"]);
+    if api_key.is_empty() {
+        let (created, updated) = account::ensure_api_key(&record)?;
+        api_key = created;
+        record = updated;
+    }
+    let secret = &record["secret"];
     let messages = body
         .get("messages")
         .and_then(Value::as_array)
@@ -36,7 +43,7 @@ pub fn forward(current: &account::Account, body: Value) -> Result<()> {
         .unwrap_or_default();
     let payload = build_payload(&messages, body.get("question"), body.get("questions"))?;
 
-    let protected = current.protected();
+    let protected = account::protected(secret);
     let headers = json!({
         "Authorization": format!("Bearer {api_key}"),
         "Content-Type": "application/json",
@@ -50,6 +57,7 @@ pub fn forward(current: &account::Account, body: Value) -> Result<()> {
         Some(&payload),
         120_000,
     )?;
+    account::unchanged(&record)?;
     let status = response.status;
     let value = client::response_json(response);
     if !(200..300).contains(&status) || errors::failed(&value) {

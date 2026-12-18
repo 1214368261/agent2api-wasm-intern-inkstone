@@ -5,7 +5,82 @@
 
 ---
 
-## 0.4.4（当前）
+## 0.0.1
+
+- 首个公开发布版本：整合原 API Key 通道与客户端协议通道为单一 Provider `intern-inkstone-api`，默认客户端通道，设置项 `channel` 切换通道、`invite` 配置邀请链接。
+- 客户端通道 `models.list` 在缓存缺失、通道不匹配或超过 10 分钟 TTL 时自动调用 `/api/orbit/v1/local-agent/models` 拉取实时模型目录，无需手动刷新或重启。
+- 其余改动对应下方 0.5.0–0.5.5 的内部迭代记录（登录不再自动创建 API Key、按需创建与账号锁、模型清单与缓存用量修正、OAuth 内置窗口等）。
+
+## 0.5.5
+
+- 调整：登录（短信 / 粘贴凭据 / OAuth）不再自动创建 API Key，只保存 `uaa-token` 等凭据，
+  避免每次重新登录都在控制台堆积孤儿 Key。
+- 改为按需创建：只有真正使用 API Key 通道（读取/刷新模型目录、发起对话）或调用
+  `intern-decision-4b` 时，才用当前 `uaa-token` 创建一把 API Key 并写回账号；已有 `apiKey` 直接复用。
+- 并发保护：`ensure_api_key()` 使用 SDK 账号锁 `AccountLock::acquire()` 串行化补建，拿到锁后重新读取账号，
+  避免模型刷新与对话并发时为同一账号各建一把 Key。
+
+## 0.5.4
+
+- 修复：API Key 通道在账号只有 `uaa-token`（没有 `apiKey`）时无法读取模型目录。
+  现在 `models.list` / `models.refresh` / 对话 / SystemOne 在缺 Key 时会用 `uaa-token`
+  按需调用官方 Key 创建接口补建一把 API Key，并通过 `account.update` 写回账号。
+- 修复：API Key 通道内置兜底模型清单更新为官方当前 9 个模型（移除已下线的
+  `Agents-A1` / `intern-s2` / `minimax-m3`，补入 `kimi-k3.1-pro`、`Sage-A1.5-1124`、
+  `Sage-A1.5-Taiyi`、`Sage-S2.1-Flash` 等），另加 `intern-decision-4b`。
+- 修复：API Key 通道把上游 DeepSeek 风格的 `prompt_cache_hit_tokens` /
+  `cache_read_tokens` 归一化为 `prompt_tokens_details.cached_tokens`，并补齐
+  `completion_tokens_details.reasoning_tokens` 与 `total_tokens`，使宿主日志能显示缓存命中。
+
+## 0.5.3
+
+- OAuth 官方登录页支持宿主「内置窗口 / 系统浏览器」两种打开方式：`browserMode` 改为 `choice`，
+  `external_browser` 设为 `false`，`captureCallback` 设为 `true`（内置窗口自动捕获回调地址，系统浏览器仍可手工粘贴）。
+
+## 0.5.2
+
+- 精简登录方式：由 5 种合并为 3 种——手机号验证码登录、粘贴凭据（自动识别
+  uaa-token / API Key / 控制台 Cookie / 账号 JSON）、官方登录页 OAuth。
+  移除重复的「粘贴 API Key」与「粘贴控制台 Cookie」入口（其能力已由统一粘贴覆盖）。
+
+## 0.5.1
+
+- 修复：插件图标恢复为官方 `assets/logo.png`（0.5.0 误用占位 `logo.svg`）。
+- 新增：设置项 `invite`（邀请码 / 邀请链接）。可填完整邀请链接，或只填邀请码/用户 ID
+  （`OpenXLab-` 开头按 `inviterUsername`、其余按 `inviterUserId` 拼接到端砚注册页）；
+  短信登录发现手机号未注册时，提示中的注册地址使用该邀请链接。
+- 设置分组名称改为「书生·端砚」。
+
+## 0.5.0
+
+把 API Key 通道（原 `inkstone` 0.1.0）整合进客户端协议通道插件，统一为单一 Provider
+`intern-inkstone-api`。
+
+**新增**：
+- 插件设置 `channel`（`settings.schema.v1`）：`client`（默认，客户端协议通道）或 `api_key`
+  （API Key 通道）；`wasm.json` 增加 `settings.v1` / `settings.schema.v1` / `sessions.v1` 与
+  `https://discovery-api.intern-ai.org.cn` 域名。
+- 统一账号模型（secret schema 2）：同一账号可同时保存 `uaa-token`、`ssoUid`、API Key 与
+  控制台 Cookie；identity 沿用 0.4.4 公式（`ssoUid` 优先，否则 `sha256(uaa)[..8]`），升级
+  不重建账号。
+- 登录方式扩展到 5 种：短信验证码、统一粘贴（uaa-token / API Key / Cookie / 账号 JSON）、
+  粘贴 API Key、粘贴控制台 Cookie、官方登录页 OAuth（粘贴回调地址换 `uaa-token`）。
+- 以 `uaa-token` 登录成功后自动通过控制台创建并探活一把本插件的 API Key；失败不阻断登录，
+  原因写入账号视图 `keyNotice`。
+- API Key 通道能力：`/v1/chat/completions` 转发、图片预检（≤100 张 / 单张 ≤10 MB / 总计
+  ≤40 MB / PNG·JPEG·WebP·GIF·BMP）、每月免费墨点签到（`checkin.claim` / `claim.status`）、
+  401/402/403 停止重试与 429/5xx 默认重试。
+- `intern-decision-4b`（SystemOne）在两通道均可用：客户端通道检测到该模型且有 API Key 时
+  转发到 `/v1/systemone`。
+- 模型目录按通道隔离缓存，切换通道后自动失效；客户端通道目录追加 `intern-decision-4b`。
+
+**保持**：客户端协议通道的对话转换、工具 schema 清洗、图片最近 4 张、会话复用（6 小时 TTL）、
+断流容错（0.4.4）、额度查询、错误脱敏。
+
+**验证**：wasm32 release 编译通过（0 warning）、单元测试（`util`、`settings`）通过、零 WASI 自检通过并已生成
+`dist/` 安装包；**尚未在宿主中安装与端到端实测**，`wasm.json` 的 `verified` 保持 `false`。
+
+## 0.4.4
 
 修用户反馈的偶发报错「端砚客户端对话流提前中断，未收到 message_end 结束标记」。
 
